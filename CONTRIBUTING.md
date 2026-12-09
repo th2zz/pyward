@@ -4,7 +4,7 @@ Thank you for your interest in contributing to `pyward`!
 
 ## Development Setup
 
-`pyward` uses [`uv`](https://docs.astral.sh/uv/) and targets Python 3.12+.
+`pyward` uses [`uv`](https://docs.astral.sh/uv/) and targets Python 3.11+.
 
 ```bash
 git clone https://github.com/th2zz/pyward.git

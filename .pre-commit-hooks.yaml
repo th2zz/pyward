@@ -3,7 +3,7 @@
   description: Run pyward cross-file semantic and architectural rules.
   entry: pyward check .
   language: python
-  types: [python]
+  files: (\.pyi?$|(?:^|/)\.pyward/rules/.*\.ya?ml$)
   pass_filenames: false
 
 - id: pyward-test-rules
@@ -11,5 +11,5 @@
   description: Run inline and companion pass/fail fixture tests for pyward rules.
   entry: pyward test-rules
   language: python
-  files: \.pyward/rules/.*\.ya?ml$
+  files: (?:^|/)\.pyward/rules/.*\.ya?ml$
   pass_filenames: false

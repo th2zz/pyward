@@ -126,18 +126,19 @@ def resolve_workspace(raw_modules: Sequence[RawModuleFacts]) -> ResolvedWorkspac
             return None, mod_id in internal_module_ids
         next_visiting = visiting | {(mod_id, member_name)}
 
-        # 1. Submodule check (works even if parent is a PEP 420 namespace package)
-        sub_mod = f"{mod_id}.{member_name}"
+        # 1. Direct definition inside `mod_id` takes precedence over same-named submodules
+        if mod_id in internal_module_ids:
+            direct = module_defs[mod_id].get(member_name)
+            if direct is not None:
+                return direct, True
+
+        # 2. Submodule check (works even if parent is a PEP 420 namespace package)
+        sub_mod = f"{mod_id}.{member_name}" if mod_id else member_name
         if sub_mod in internal_module_ids:
             return sub_mod, True
 
         if mod_id not in internal_module_ids:
             return _format_external_symbol(mod_id, member_name), False
-
-        # 2. Direct definition inside `mod_id`
-        direct = module_defs[mod_id].get(member_name)
-        if direct is not None:
-            return direct, True
 
         # 3. Module-level import / re-export inside `mod_id`
         binding = module_bindings[mod_id].get(member_name)
@@ -156,6 +157,8 @@ def resolve_workspace(raw_modules: Sequence[RawModuleFacts]) -> ResolvedWorkspac
         explicit_all_set = set(mod.explicit_all_names)
         for imp in mod.imports:
             is_internal = imp.to_module_id in internal_module_ids
+            resolved_to_module_id = imp.to_module_id
+            resolved_imported_name = imp.imported_name
             target_sym_id: str | None = None
 
             if imp.imported_name == "*":
@@ -169,12 +172,21 @@ def resolve_workspace(raw_modules: Sequence[RawModuleFacts]) -> ResolvedWorkspac
                 target_sym_id = resolved_target
                 if target_is_internal:
                     is_internal = True
+                if resolved_target is not None and resolved_target in internal_module_ids:
+                    sub_mod = (
+                        f"{imp.to_module_id}.{imp.imported_name}"
+                        if imp.to_module_id
+                        else imp.imported_name
+                    )
+                    if resolved_target == sub_mod:
+                        resolved_to_module_id = sub_mod
+                        resolved_imported_name = None
 
             resolved_imports.append(
                 ResolvedImport(
                     from_module_id=imp.from_module_id,
-                    to_module_id=imp.to_module_id,
-                    imported_name=imp.imported_name,
+                    to_module_id=resolved_to_module_id,
+                    imported_name=resolved_imported_name,
                     alias=imp.alias,
                     target_symbol_id=target_sym_id,
                     is_internal=is_internal,

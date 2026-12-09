@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from pyward.engine import evaluate_rule
+from pyward.rules import RuleSpec
 from pyward.store import FactStore
 
 
@@ -381,3 +383,171 @@ def test_dogfood_pyward_repository() -> None:
             "WHERE from_module_id = 'tests.test_cli' AND to_symbol_id = 'pyward.cli:main';"
         )
         assert len(test_rows) >= 1
+
+
+def test_nested_conditional_symbols_with_same_name_do_not_collide(tmp_path: Path) -> None:
+    _write_files(
+        tmp_path,
+        {
+            "example.py": (
+                "def a(flag):\n"
+                "    if flag:\n"
+                "        def helper():\n"
+                "            pass\n\n"
+                "def b(flag):\n"
+                "    if flag:\n"
+                "        def helper():\n"
+                "            pass\n\n"
+                "def c(flag):\n"
+                "    if flag:\n"
+                "        def helper():\n"
+                "            return 1\n"
+                "    else:\n"
+                "        def helper():\n"
+                "            return 2\n\n"
+                "def d():\n"
+                "    try:\n"
+                "        with ctx():\n"
+                "            class Inner:\n"
+                "                def run(self):\n"
+                "                    pass\n"
+                "    except Exception:\n"
+                "        class Inner:\n"
+                "            def run(self):\n"
+                "                pass\n\n"
+                "def e(val):\n"
+                "    match val:\n"
+                "        case 1:\n"
+                "            def matched():\n"
+                "                return 1\n"
+                "        case _:\n"
+                "            def matched():\n"
+                "                return 0\n"
+            ),
+        },
+    )
+
+    with FactStore(":memory:") as store:
+        stats = store.index(tmp_path)
+        assert stats.parse_errors == []
+        _, rows = store.query("SELECT id FROM symbols ORDER BY id;")
+        ids = {r[0] for r in rows}
+        assert {
+            "example:a.helper",
+            "example:b.helper",
+            "example:c.helper",
+            "example:c.helper#2",
+            "example:d.Inner",
+            "example:d.Inner.run",
+            "example:d.Inner#2",
+            "example:d.Inner#2.run",
+            "example:e.matched",
+            "example:e.matched#2",
+        }.issubset(ids)
+
+
+def test_from_package_import_submodule_exposes_module_edge(tmp_path: Path) -> None:
+    _write_files(
+        tmp_path,
+        {
+            "example/__init__.py": "",
+            "example/core/__init__.py": "",
+            "example/shared/__init__.py": "",
+            "example/web/__init__.py": "",
+            "example/web/endpoint.py": "def handle():\n    return 200\n",
+            "example/shared/helper.py": "import example.web.endpoint\n",
+            "example/core/job.py": "from example.shared import helper\n",
+            "example/core/job_alias.py": "from example.shared import helper as h\n",
+            "example/core/job_rel.py": "from ..shared import helper\n",
+            "ns_pkg/leaf.py": "def fn():\n    return 1\n",
+            "ns_caller.py": "from ns_pkg import leaf\n",
+        },
+    )
+
+    with FactStore(":memory:") as store:
+        stats = store.index(tmp_path)
+        assert stats.parse_errors == []
+
+        _, imp_rows = store.query(
+            """
+            SELECT from_module_id, to_module_id, imported_name, target_symbol_id, is_internal
+            FROM imports
+            WHERE from_module_id IN (
+                'example.core.job', 'example.core.job_alias', 'example.core.job_rel', 'ns_caller'
+            )
+            ORDER BY from_module_id;
+            """
+        )
+        assert imp_rows == [
+            ("example.core.job", "example.shared.helper", None, "example.shared.helper", 1),
+            ("example.core.job_alias", "example.shared.helper", None, "example.shared.helper", 1),
+            ("example.core.job_rel", "example.shared.helper", None, "example.shared.helper", 1),
+            ("ns_caller", "ns_pkg.leaf", None, "ns_pkg.leaf", 1),
+        ]
+
+        forbid_rule = RuleSpec(
+            id="core-web-boundary",
+            preset="forbid_import_path",
+            severity="error",
+            message="Keep web dependencies out of core.",
+            config={
+                "from_modules": ["example.core.**"],
+                "to_modules": ["example.web.**"],
+                "ignore_type_checking": True,
+                "ignore_lazy": False,
+            },
+        )
+        forbid_diags = evaluate_rule(store, tmp_path, forbid_rule)
+        assert [d.primary_location.symbol for d in forbid_diags] == [
+            "example.core.job",
+            "example.core.job_alias",
+            "example.core.job_rel",
+        ]
+        assert [h.to_module for h in forbid_diags[0].witness_path] == [
+            "example.shared.helper",
+            "example.web.endpoint",
+        ]
+
+        restrict_rule = RuleSpec(
+            id="restrict-web",
+            preset="restrict_import",
+            severity="error",
+            message="Only shared may import web.",
+            config={
+                "targets": ["example.web.**"],
+                "allow_in": ["example.web.**"],
+                "allow_symbols": [],
+                "mode": "transitive",
+                "ignore_type_checking": True,
+                "ignore_lazy": False,
+            },
+        )
+        restrict_diags = evaluate_rule(store, tmp_path, restrict_rule)
+        by_sym = {d.primary_location.symbol: d for d in restrict_diags}
+        assert "example.core.job" in by_sym
+        assert [h.to_module for h in by_sym["example.core.job"].witness_path] == [
+            "example.shared.helper",
+            "example.web.endpoint",
+        ]
+
+
+def test_from_package_import_direct_init_symbol_keeps_symbol_precedence(tmp_path: Path) -> None:
+    _write_files(
+        tmp_path,
+        {
+            "pkg/__init__.py": "def helper():\n    return 'top'\n",
+            "pkg/helper.py": "VALUE = 1\n",
+            "caller.py": "from pkg import helper\n",
+        },
+    )
+
+    with FactStore(":memory:") as store:
+        store.index(tmp_path)
+        _, rows = store.query(
+            """
+            SELECT to_module_id, imported_name, target_symbol_id
+            FROM imports
+            WHERE from_module_id = 'caller';
+            """
+        )
+        assert rows == [("pkg", "helper", "pkg:helper")]

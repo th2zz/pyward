@@ -71,7 +71,10 @@ def filter_diff_diagnostics(
             raise DiffError(f"Failed to export snapshot for '{base_ref}': {err}")
 
         with tarfile.open(tar_path, mode="r:") as tf:
-            tf.extractall(snapshot_dir, filter="data")
+            if hasattr(tarfile, "data_filter"):
+                tf.extractall(snapshot_dir, filter="data")
+            else:
+                tf.extractall(snapshot_dir)
 
         base_source_roots: list[Path] | None = None
         if source_roots:

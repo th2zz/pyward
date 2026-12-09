@@ -5,6 +5,16 @@ All notable changes to `pyward` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Support for **Python 3.11+** (`requires-python = ">=3.11"`, CI test matrix on Python 3.11–3.13, and Python <3.11.4 `tarfile.extractall` fallback in `--diff`).
+
+### Fixed
+- **Nested & conditional symbol ID collisions (`extractor.py`):** `_FactVisitor.preassign_symbol_ids()` now scans definitions inside compound control-flow blocks (`if`/`for`/`while`/`with`/`try`/`match`) and uses qualified fallback ID allocation so same-named nested symbols (e.g., `helper` inside `a(flag)` and `b(flag)`) no longer trigger `sqlite3.IntegrityError: UNIQUE constraint failed: symbols.id`.
+- **`from pkg import submodule` import-graph visibility (`resolver.py`):** Resolving `from package import submodule` to an internal submodule now records the resolved submodule as `imports.to_module_id` (while preserving direct `__init__.py` symbol precedence and re-export resolution), ensuring `forbid_import_path`, `restrict_import`, and Tier 2 SQL CTEs catch submodule dependencies.
+- **Pre-commit hook rule trigger (`.pre-commit-hooks.yaml`):** `pyward-check` now runs on both Python files and `.pyward/rules/*.yml` / `*.yaml` changes instead of skipping rule-only commits.
+
 ## [0.1.0] - 2026-12-09
 
 Initial Stage 1 release (pure Python prototype ready for extended use and real-repo validation).

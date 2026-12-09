@@ -11,7 +11,7 @@
 
 ## Installation & Quickstart
 
-Requires **Python 3.12+**.
+Requires **Python 3.11+**.
 
 ### Try immediately with `uvx` (zero install)
 ```bash

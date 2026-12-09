@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
+import yaml
 
 from pyward import __version__
 from pyward.cli import main
@@ -166,3 +168,25 @@ def test_facts_cli_end_to_end(tmp_path: Path, capsys: pytest.CaptureFixture[str]
     )
     sql_payload = json.loads(capsys.readouterr().out)
     assert sql_payload["rows"] == [{"id": "pkg.mod:greet"}]
+
+
+def test_pre_commit_hooks_trigger_on_python_and_rule_yaml() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    hooks_data = yaml.safe_load((repo_root / ".pre-commit-hooks.yaml").read_text(encoding="utf-8"))
+    by_id = {entry["id"]: entry for entry in hooks_data}
+
+    check_hook = by_id["pyward-check"]
+    assert "types" not in check_hook
+    check_pattern = re.compile(check_hook["files"])
+    assert check_pattern.search("app/main.py")
+    assert check_pattern.search("app/stubs.pyi")
+    assert check_pattern.search(".pyward/rules/boundary.yaml")
+    assert check_pattern.search("packages/svc/.pyward/rules/boundary.yml")
+    assert not check_pattern.search("README.md")
+    assert not check_pattern.search(".github/workflows/ci.yml")
+
+    test_hook = by_id["pyward-test-rules"]
+    test_pattern = re.compile(test_hook["files"])
+    assert test_pattern.search(".pyward/rules/boundary.yaml")
+    assert test_pattern.search("packages/svc/.pyward/rules/boundary.yml")
+    assert not test_pattern.search("app/main.py")

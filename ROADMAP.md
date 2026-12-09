@@ -6,7 +6,7 @@
 
 ## Stage 1 — Python Prototype (Validate Fact Schema & Rule Ergonomics) *(Complete — v0.1.0)*
 
-**Stack:** Python 3.12+, `uv`, stdlib `ast`, SQLite (with recursive CTEs), `pyyaml`.  
+**Stack:** Python 3.11+, `uv`, stdlib `ast`, SQLite (with recursive CTEs), `pyyaml`.  
 **Goal:** Prove the 10-table fact schema (Schema v2) and two-tier rule model on real repositories before committing to Rust data structures.
 
 ### M1 — Fact Extractor & SQLite Store *(Complete)*

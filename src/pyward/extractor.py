@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import builtins
 import json
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 
 from pyward.models import (
@@ -252,6 +253,31 @@ def _resolve_relative_module(
     return ".".join(base_parts)
 
 
+def _iter_scope_statements(stmts: Sequence[ast.stmt]) -> Iterator[ast.stmt]:
+    """Yield statements belonging to the current lexical scope.
+
+    Descends into compound control-flow blocks (``if``, loops, ``with``, ``try``,
+    ``match``) because Python shares enclosing function/class/module scope across
+    them, while stopping at nested ``def``/``async def``/``class`` headers.
+    """
+    for stmt in stmts:
+        yield stmt
+        if isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+            yield from _iter_scope_statements(stmt.body)
+            yield from _iter_scope_statements(stmt.orelse)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            yield from _iter_scope_statements(stmt.body)
+        elif isinstance(stmt, (ast.Try, ast.TryStar)):
+            yield from _iter_scope_statements(stmt.body)
+            for handler in stmt.handlers:
+                yield from _iter_scope_statements(handler.body)
+            yield from _iter_scope_statements(stmt.orelse)
+            yield from _iter_scope_statements(stmt.finalbody)
+        elif isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                yield from _iter_scope_statements(case.body)
+
+
 def _collect_target_names(target: ast.AST, out: set[str]) -> None:
     if isinstance(target, ast.Name):
         out.add(target.id)
@@ -392,6 +418,20 @@ class _FactVisitor(ast.NodeVisitor):
         self.type_checking_aliases: set[str] = {"TYPE_CHECKING"}
         self.used_symbol_ids: set[str] = {module_id}
         self._node_symbol_ids: dict[int, str] = {}
+        self._symbol_id_counters: dict[str, int] = {}
+
+    def _allocate_unique_symbol_id(self, base_id: str, *, prefer_bare: bool = True) -> str:
+        """Reserve and return a unique symbol ID under ``base_id``."""
+        if prefer_bare and base_id not in self.used_symbol_ids:
+            self.used_symbol_ids.add(base_id)
+            return base_id
+        idx = max(self._symbol_id_counters.get(base_id, 1) + 1, 2)
+        while f"{base_id}#{idx}" in self.used_symbol_ids:
+            idx += 1
+        self._symbol_id_counters[base_id] = idx
+        sym_id = f"{base_id}#{idx}"
+        self.used_symbol_ids.add(sym_id)
+        return sym_id
 
     def preassign_symbol_ids(self, tree: ast.Module) -> None:
         """Pre-assign deterministic unique symbol IDs (preferring non-@overload defs)."""
@@ -399,11 +439,12 @@ class _FactVisitor(ast.NodeVisitor):
         def _scan_body(
             stmts: list[ast.stmt], qual_prefix: str, in_class: bool, top_level: bool
         ) -> None:
-            # First pass in this block: identify base qualnames that have a non-overload definition.
+            # First pass in this scope: identify base qualnames that have a non-overload def.
             candidates: list[tuple[ast.AST, str, bool]] = []
             has_non_overload: set[str] = set()
 
-            for stmt in stmts:
+            for stmt in _iter_scope_statements(stmts):
+                is_direct_stmt = stmt in stmts
                 if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     qname = f"{qual_prefix}.{stmt.name}" if qual_prefix else stmt.name
                     is_ov = any(_is_overload_decorator(d) for d in stmt.decorator_list)
@@ -414,47 +455,37 @@ class _FactVisitor(ast.NodeVisitor):
                     qname = f"{qual_prefix}.{stmt.name}" if qual_prefix else stmt.name
                     candidates.append((stmt, qname, False))
                     has_non_overload.add(qname)
-                elif top_level and isinstance(stmt, ast.Assign):
+                elif top_level and is_direct_stmt and isinstance(stmt, ast.Assign):
                     for target in stmt.targets:
                         if isinstance(target, ast.Name):
                             qname = target.id
                             candidates.append((target, qname, False))
                             has_non_overload.add(qname)
-                elif top_level and isinstance(stmt, ast.AnnAssign):
+                elif top_level and is_direct_stmt and isinstance(stmt, ast.AnnAssign):
                     if isinstance(stmt.target, ast.Name):
                         qname = stmt.target.id
                         candidates.append((stmt.target, qname, False))
                         has_non_overload.add(qname)
 
             canonical_claimed: set[str] = set()
-            counters: dict[str, int] = {}
 
             for node, qname, is_ov in candidates:
                 base_id = f"{self.module_id}:{qname}"
-                if not is_ov or qname not in has_non_overload:
-                    if base_id not in canonical_claimed and base_id not in self.used_symbol_ids:
-                        sym_id = base_id
-                        canonical_claimed.add(base_id)
-                    else:
-                        idx = counters.get(base_id, 1) + 1
-                        while f"{base_id}#{idx}" in self.used_symbol_ids:
-                            idx += 1
-                        counters[base_id] = idx
-                        sym_id = f"{base_id}#{idx}"
+                if (not is_ov or qname not in has_non_overload) and (
+                    base_id not in canonical_claimed and base_id not in self.used_symbol_ids
+                ):
+                    sym_id = self._allocate_unique_symbol_id(base_id, prefer_bare=True)
+                    canonical_claimed.add(base_id)
                 else:
-                    idx = counters.get(base_id, 1) + 1
-                    while f"{base_id}#{idx}" in self.used_symbol_ids:
-                        idx += 1
-                    counters[base_id] = idx
-                    sym_id = f"{base_id}#{idx}"
+                    sym_id = self._allocate_unique_symbol_id(base_id, prefer_bare=False)
 
-                self.used_symbol_ids.add(sym_id)
                 self._node_symbol_ids[id(node)] = sym_id
 
+                child_qual = sym_id.split(":", 1)[1]
                 if isinstance(node, ast.ClassDef):
-                    _scan_body(node.body, qname, in_class=True, top_level=False)
+                    _scan_body(node.body, child_qual, in_class=True, top_level=False)
                 elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    _scan_body(node.body, qname, in_class=False, top_level=False)
+                    _scan_body(node.body, child_qual, in_class=False, top_level=False)
 
         _scan_body(tree.body, qual_prefix="", in_class=False, top_level=True)
 
@@ -797,10 +828,10 @@ class _FactVisitor(ast.NodeVisitor):
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         parent = self.current_scope
         top_level = self._is_top_level_scope()
+        qual = f"{parent.qual_prefix}.{node.name}" if parent.qual_prefix else node.name
         sym_id = self._node_symbol_ids.get(id(node))
         if sym_id is None:
-            sym_id = f"{self.module_id}:{node.name}"
-        qual = f"{parent.qual_prefix}.{node.name}" if parent.qual_prefix else node.name
+            sym_id = self._allocate_unique_symbol_id(f"{self.module_id}:{qual}")
         vis = _visibility(node.name)
 
         self.facts.symbols.append(
@@ -845,10 +876,10 @@ class _FactVisitor(ast.NodeVisitor):
         top_level = self._is_top_level_scope()
         is_method = parent.kind == "class"
         kind = "method" if is_method else ("async_function" if is_async else "function")
+        qual = f"{parent.qual_prefix}.{node.name}" if parent.qual_prefix else node.name
         sym_id = self._node_symbol_ids.get(id(node))
         if sym_id is None:
-            sym_id = f"{self.module_id}:{node.name}"
-        qual = f"{parent.qual_prefix}.{node.name}" if parent.qual_prefix else node.name
+            sym_id = self._allocate_unique_symbol_id(f"{self.module_id}:{qual}")
         vis = _visibility(node.name)
 
         ret_ann_expr = ast.unparse(node.returns) if node.returns is not None else None
