@@ -14,7 +14,7 @@ venv/
 .mypy_cache/
 
 # pyward
-.pyward/
+.pyward/cache.sqlite*
 
 # SQLite temporary files
 *.sqlite-journal

@@ -1,0 +1,76 @@
+rules:
+  - id: no-core-to-cli
+    severity: error
+    preset: forbid_import_path
+    message: "Core pyward modules must never depend on pyward.cli (even transitively)."
+    from_modules:
+      - "pyward.models"
+      - "pyward.schema"
+      - "pyward.globmatch"
+      - "pyward.diagnostics"
+      - "pyward.discovery"
+      - "pyward.extractor"
+      - "pyward.resolver"
+      - "pyward.store"
+      - "pyward.rules"
+      - "pyward.engine"
+      - "pyward.rule_tester"
+    to_modules:
+      - "pyward.cli"
+    ignore_type_checking: true
+    suggest: "Keep CLI wiring in pyward.cli and pass plain dataclasses/configs into core modules."
+    tests:
+      pass:
+        - name: core_imports_core_only
+          files:
+            pyward/__init__.py: ""
+            pyward/models.py: "class Item: pass\n"
+            pyward/engine.py: "from pyward.models import Item\n"
+            pyward/cli.py: "from pyward.engine import *\n"
+      fail:
+        - name: core_transitively_imports_cli
+          files:
+            pyward/__init__.py: ""
+            pyward/cli.py: "def main(): ...\n"
+            pyward/helper.py: "from pyward.cli import main\n"
+            pyward/engine.py: "from pyward.helper import main\n"
+          expect:
+            - rule: no-core-to-cli
+              witness_modules:
+                - pyward.engine
+                - pyward.helper
+                - pyward.cli
+
+  - id: no-pass1-to-pass2-or-store
+    severity: error
+    preset: forbid_import_path
+    message: "Pass 1 modules (discovery, extractor) must never depend on Pass 2, store, or engine."
+    from_modules:
+      - "pyward.discovery"
+      - "pyward.extractor"
+    to_modules:
+      - "pyward.resolver"
+      - "pyward.store"
+      - "pyward.engine"
+      - "pyward.rule_tester"
+    ignore_type_checking: true
+    suggest: "Communicate via raw dataclasses in pyward.models instead."
+    tests:
+      pass:
+        - name: extractor_depends_only_on_models
+          files:
+            pyward/__init__.py: ""
+            pyward/models.py: "class Raw: pass\n"
+            pyward/extractor.py: "from pyward.models import Raw\n"
+            pyward/resolver.py: "from pyward.models import Raw\n"
+      fail:
+        - name: extractor_imports_resolver
+          files:
+            pyward/__init__.py: ""
+            pyward/resolver.py: "def resolve(): ...\n"
+            pyward/extractor.py: "from pyward.resolver import resolve\n"
+          expect:
+            - rule: no-pass1-to-pass2-or-store
+              witness_modules:
+                - pyward.extractor
+                - pyward.resolver

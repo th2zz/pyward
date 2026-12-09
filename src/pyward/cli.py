@@ -11,7 +11,19 @@ from dataclasses import asdict
 from pathlib import Path
 
 from pyward import __version__
+from pyward.diagnostics import format_json, format_sarif, format_text
+from pyward.engine import evaluate_rules
+from pyward.rule_tester import run_rule_tests
+from pyward.rules import (
+    CAPABILITY_BOUNDARIES,
+    PRESET_CAPABILITIES,
+    RuleSpec,
+    RuleValidationError,
+    load_rules,
+)
 from pyward.store import FactStore
+
+_SEVERITY_RANK = {"info": 1, "warning": 2, "error": 3}
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -38,16 +50,46 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Root directory of the Python project to analyze (default: '.').",
     )
     check_parser.add_argument(
+        "--rules",
+        action="append",
+        dest="rules_paths",
+        default=None,
+        help="Rule YAML file or directory (repeatable; default: <path>/.pyward/rules).",
+    )
+    check_parser.add_argument(
+        "--db",
+        default=None,
+        help="Path to the SQLite database file (default: <path>/.pyward/cache.sqlite).",
+    )
+    check_parser.add_argument(
+        "--source-root",
+        action="append",
+        dest="source_roots",
+        default=None,
+        help="Explicit source root directory relative to project root (repeatable).",
+    )
+    check_parser.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="Ignore cached file facts and perform a full re-parse and re-link.",
+    )
+    check_parser.add_argument(
         "--diff",
         metavar="BASE_REF",
         default=None,
-        help="Only report violations newly introduced relative to BASE_REF (e.g. origin/main).",
+        help="Only report violations newly introduced relative to BASE_REF (M4).",
     )
     check_parser.add_argument(
         "--format",
         choices=["text", "json", "sarif"],
         default="text",
         help="Output format (default: text).",
+    )
+    check_parser.add_argument(
+        "--fail-on",
+        choices=["error", "warning", "info"],
+        default="error",
+        help="Minimum severity that causes a non-zero exit code (default: error).",
     )
 
     test_parser = subparsers.add_parser(
@@ -57,8 +99,25 @@ def _build_parser() -> argparse.ArgumentParser:
     test_parser.add_argument(
         "rules_path",
         nargs="?",
-        default=".",
-        help="Path to a rule file or directory containing rule files (default: '.').",
+        default=None,
+        help="Path to a rule file or directory (default: .pyward/rules if present, else '.').",
+    )
+    test_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit structured JSON output.",
+    )
+
+    presets_parser = subparsers.add_parser(
+        "presets",
+        help="Show supported Tier 1 rule presets and static capability boundaries.",
+    )
+    presets_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit structured JSON output.",
     )
 
     facts_parser = subparsers.add_parser(
@@ -158,6 +217,145 @@ def _run_facts(args: argparse.Namespace) -> int:
         return 0
 
 
+def _run_check(args: argparse.Namespace) -> int:
+    root = Path(args.path).resolve()
+    if not root.is_dir():
+        print(f"error: project path is not a directory: {root}", file=sys.stderr)
+        return 2
+
+    if args.diff is not None:
+        print(
+            f"warning: --diff {args.diff} diff-gating is planned for M4; running full check.",
+            file=sys.stderr,
+        )
+
+    rule_paths: list[Path]
+    if args.rules_paths:
+        rule_paths = [
+            (Path(p) if Path(p).is_absolute() else root / p).resolve()
+            for p in args.rules_paths
+        ]
+    else:
+        default_rules_dir = root / ".pyward" / "rules"
+        if not default_rules_dir.exists():
+            print(
+                f"error: no rules path provided and default '{default_rules_dir}' does not exist.",
+                file=sys.stderr,
+            )
+            return 2
+        rule_paths = [default_rules_dir]
+
+    loaded_rules: list[RuleSpec] = []
+    seen_ids: set[str] = set()
+    try:
+        for rp in rule_paths:
+            for rule in load_rules(rp):
+                if rule.id in seen_ids:
+                    raise RuleValidationError(f"Duplicate rule id '{rule.id}' found.")
+                seen_ids.add(rule.id)
+                loaded_rules.append(rule)
+    except RuleValidationError as exc:
+        print(f"rule error: {exc}", file=sys.stderr)
+        return 2
+
+    db_path: Path | str = root / ".pyward" / "cache.sqlite" if args.db is None else args.db
+    source_roots = [Path(sr) for sr in args.source_roots] if args.source_roots else None
+
+    with FactStore(db_path) as store:
+        store.index(root, source_roots=source_roots, force=args.rebuild)
+        try:
+            diagnostics = evaluate_rules(store, root, loaded_rules)
+        except sqlite3.Error as exc:
+            print(f"sql error: {exc}", file=sys.stderr)
+            return 2
+
+    if args.format == "json":
+        print(format_json(diagnostics, diff_base=args.diff))
+    elif args.format == "sarif":
+        print(format_sarif(diagnostics))
+    else:
+        print(format_text(diagnostics))
+
+    threshold = _SEVERITY_RANK[args.fail_on]
+    has_failing = any(_SEVERITY_RANK.get(d.severity, 0) >= threshold for d in diagnostics)
+    return 1 if has_failing else 0
+
+
+def _run_test_rules(args: argparse.Namespace) -> int:
+    if args.rules_path is not None:
+        target = Path(args.rules_path).resolve()
+    else:
+        default_dir = Path(".pyward/rules").resolve()
+        target = default_dir if default_dir.exists() else Path(".").resolve()
+
+    try:
+        rules = load_rules(target)
+    except RuleValidationError as exc:
+        print(f"rule error: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        report = run_rule_tests(rules)
+    except sqlite3.Error as exc:
+        print(f"sql error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.as_json:
+        print(json.dumps(asdict(report), indent=2))
+        return 1 if report.failed > 0 else 0
+
+    for res in report.results:
+        badge = "PASS" if res.passed else "FAIL"
+        line = f"[{badge}] {res.rule_id} ({res.case_kind}: {res.case_name})"
+        if res.detail:
+            line += f" -- {res.detail}"
+        print(line)
+
+    print(
+        f"\n{report.passed}/{report.total} fixture(s) passed "
+        f"across {len(rules)} rule(s)."
+    )
+    return 1 if report.failed > 0 else 0
+
+
+def _run_presets(args: argparse.Namespace) -> int:
+    payload = {
+        "presets": PRESET_CAPABILITIES,
+        "tier2_escape_hatch": (
+            "Use `query:` (read-only SQLite SQL over the 9 fact tables) when Tier 1 presets "
+            "cannot express a custom multi-table join."
+        ),
+        "boundaries": CAPABILITY_BOUNDARIES,
+    }
+    if args.as_json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print("pyward Tier 1 YAML Presets:\n")
+    for name, info in PRESET_CAPABILITIES.items():
+        print(f"  * {name}: {info['summary']}")
+        if info["required"]:
+            print(f"      required: {', '.join(info['required'])}")
+        if info["optional"]:
+            print(f"      optional: {', '.join(info['optional'])}")
+        if "where_keys" in info:
+            print(f"      where keys: {', '.join(info['where_keys'])}")
+        if "clause_keys" in info:
+            print(f"      clause keys: {', '.join(info['clause_keys'])}")
+
+    print("\nTier 2 Escape Hatch:")
+    print(f"  * {payload['tier2_escape_hatch']}")
+
+    print("\nWhat pyward CAN Check:")
+    for item in CAPABILITY_BOUNDARIES["can_check"]:
+        print(f"  + {item}")
+
+    print("\nWhat pyward CANNOT Check (By Design):")
+    for item in CAPABILITY_BOUNDARIES["cannot_check"]:
+        print(f"  - {item}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for the ``pyward`` CLI."""
     parser = _build_parser()
@@ -169,9 +367,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "facts":
         return _run_facts(args)
+    if args.command == "check":
+        return _run_check(args)
+    if args.command == "test-rules":
+        return _run_test_rules(args)
+    if args.command == "presets":
+        return _run_presets(args)
 
-    print(f"pyward {args.command}: not yet implemented (see ROADMAP.md M2-M4).")
-    return 0
+    parser.print_help()
+    return 2
 
 
 if __name__ == "__main__":

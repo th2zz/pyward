@@ -1,0 +1,226 @@
+rules:
+  - id: no-controller-to-router
+    severity: error
+    preset: forbid_import_path
+    message: "Controllers must not depend on routers (even transitively)."
+    from_modules: "app.controllers.**"
+    to_modules: "app.routers.**"
+    ignore_type_checking: true
+    ignore_lazy: false
+    suggest: "Move shared request/response schemas into app.schemas and depend on those instead."
+    tests:
+      pass:
+        - name: type_checking_only_is_allowed
+          files:
+            app/__init__.py: ""
+            app/routers/__init__.py: ""
+            app/routers/orders.py: "def create_order_route(): ...\n"
+            app/controllers/__init__.py: ""
+            app/controllers/orders.py: |
+              from typing import TYPE_CHECKING
+              if TYPE_CHECKING:
+                  from app.routers.orders import create_order_route
+      fail:
+        - name: transitive_via_helper
+          files:
+            app/__init__.py: ""
+            app/routers/__init__.py: ""
+            app/routers/orders.py: "def router_helper(): ...\n"
+            app/helpers/__init__.py: ""
+            app/helpers/links.py: "from app.routers.orders import router_helper\n"
+            app/controllers/__init__.py: ""
+            app/controllers/orders.py: "from app.helpers.links import router_helper\n"
+          expect:
+            - rule: no-controller-to-router
+              witness_modules:
+                - app.controllers.orders
+                - app.helpers.links
+                - app.routers.orders
+
+  - id: fastapi-mutating-routes-require-auth
+    severity: error
+    preset: require_contract
+    message: "Mutating FastAPI route handler is missing CurrentUser dependency or auth.require_permission() call."
+    where:
+      decorated_with:
+        - "router.post"
+        - "router.put"
+        - "router.delete"
+        - "router.patch"
+        - "app.post"
+        - "app.put"
+        - "app.delete"
+        - "app.patch"
+    require_any:
+      has_parameter_annotation:
+        - "app.auth:CurrentUser"
+      calls:
+        - "app.auth:require_permission"
+    suggest: "Add a `user: CurrentUser` parameter or call `app.auth.require_permission(...)`."
+    tests:
+      pass:
+        - name: authenticated_via_parameter_annotation
+          files:
+            app/__init__.py: ""
+            app/auth.py: |
+              class CurrentUser: ...
+              def require_permission(perm: str): ...
+            app/routers/__init__.py: ""
+            app/routers/orders.py: |
+              from app.auth import CurrentUser
+              @router.post("/orders")
+              def create_order(user: CurrentUser):
+                  return {"ok": True}
+        - name: authenticated_via_explicit_call_alias
+          files:
+            app/__init__.py: ""
+            app/auth.py: "def require_permission(perm: str): ...\n"
+            app/routers/__init__.py: ""
+            app/routers/orders.py: |
+              from app.auth import require_permission as check_perm
+              @router.delete("/orders/{id}")
+              def delete_order(id: int):
+                  check_perm("orders:delete")
+      fail:
+        - name: unauthenticated_post_route
+          files:
+            app/__init__.py: ""
+            app/auth.py: |
+              class CurrentUser: ...
+              def require_permission(perm: str): ...
+            app/routers/__init__.py: ""
+            app/routers/orders.py: |
+              @router.post("/orders")
+              def create_order():
+                  return {"ok": True}
+          expect:
+            - rule: fastapi-mutating-routes-require-auth
+              file: app/routers/orders.py
+              symbol: create_order
+
+  - id: no-legacy-billing-outside-compat
+    severity: error
+    preset: forbid_call
+    message: "Calls to app.legacy_billing.charge are forbidden outside app.compat.*."
+    target_symbols:
+      - "app.legacy_billing:charge"
+    allow_in_modules:
+      - "app.compat.**"
+    suggest: "Call app.billing.v2.charge_customer() instead."
+    tests:
+      pass:
+        - name: allowed_inside_compat_adapter
+          files:
+            app/__init__.py: ""
+            app/legacy_billing.py: "def charge(amount: int): ...\n"
+            app/compat/__init__.py: ""
+            app/compat/billing_adapter.py: |
+              from app.legacy_billing import charge
+              def legacy_charge(amount: int):
+                  return charge(amount)
+      fail:
+        - name: blocked_through_reexport_and_alias
+          files:
+            app/__init__.py: ""
+            app/legacy_billing.py: "def charge(amount: int): ...\n"
+            app/services/__init__.py: |
+              from app.legacy_billing import charge as legacy_charge
+            app/checkout/__init__.py: ""
+            app/checkout/flow.py: |
+              from app.services import legacy_charge as do_bill
+              def run():
+                  do_bill(100)
+          expect:
+            - rule: no-legacy-billing-outside-compat
+              file: app/checkout/flow.py
+              line: 3
+
+  - id: no-dead-symbols
+    severity: warning
+    preset: dead_symbols
+    message: "Symbol is unreachable from any configured entry point."
+    entrypoint_packs:
+      - fastapi
+      - pytest
+      - pydantic
+      - cli-main
+    include_kinds: ["function", "async_function", "class", "method"]
+    ignore_dunder: true
+    ignore_public_all_exports: true
+    downgrade_on_dynamic_escapes: true
+    min_confidence: high
+    tests:
+      pass:
+        - name: reachable_from_fastapi_route
+          files:
+            app/__init__.py: ""
+            app/helpers.py: |
+              def compute_total(x: int) -> int:
+                  return x * 2
+            app/routes.py: |
+              from app.helpers import compute_total
+              @router.get("/total")
+              def get_total():
+                  return compute_total(21)
+      fail:
+        - name: orphaned_helper_after_refactor
+          files:
+            app/__init__.py: ""
+            app/helpers.py: |
+              def compute_total(x: int) -> int:
+                  return x * 2
+              def obsolete_discount(x: int) -> int:
+                  return x - 5
+            app/routes.py: |
+              from app.helpers import compute_total
+              @router.get("/total")
+              def get_total():
+                  return compute_total(21)
+          expect:
+            - rule: no-dead-symbols
+              file: app/helpers.py
+              symbol: obsolete_discount
+              confidence: high
+
+  - id: domain-service-no-raw-sql
+    severity: error
+    preset: require_contract
+    message: "DomainService subclasses must not transitively import sqlalchemy or call execute()."
+    where:
+      symbol_kind: class
+      inherits_from: "app.domain.base:DomainService"
+      exclude_modules: "app.domain.base"
+    forbid:
+      imports:
+        - "sqlalchemy.**"
+      calls:
+        - "*.execute"
+    suggest: "Inject a Repository interface instead of importing SQLAlchemy or calling execute()."
+    tests:
+      pass:
+        - name: clean_domain_service
+          files:
+            app/__init__.py: ""
+            app/domain/__init__.py: ""
+            app/domain/base.py: "class DomainService: ...\n"
+            app/domain/orders.py: |
+              from app.domain.base import DomainService
+              class OrderService(DomainService):
+                  def create(self, repo):
+                      return repo.save()
+      fail:
+        - name: domain_service_imports_sqlalchemy
+          files:
+            app/__init__.py: ""
+            app/domain/__init__.py: ""
+            app/domain/base.py: "class DomainService: ...\n"
+            app/domain/orders.py: |
+              from sqlalchemy.orm import Session
+              from app.domain.base import DomainService
+              class OrderService(DomainService):
+                  def create(self, db: Session):
+                      return db
+          expect:
+            - rule: domain-service-no-raw-sql
+              file: app/domain/orders.py
+              symbol: OrderService

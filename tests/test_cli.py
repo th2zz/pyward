@@ -26,10 +26,11 @@ def test_no_args_prints_help(capsys: pytest.CaptureFixture[str]) -> None:
     assert "usage: pyward" in captured.out
     assert "check" in captured.out
     assert "test-rules" in captured.out
+    assert "presets" in captured.out
     assert "facts" in captured.out
 
 
-@pytest.mark.parametrize("subcommand", ["check", "test-rules", "facts"])
+@pytest.mark.parametrize("subcommand", ["check", "test-rules", "presets", "facts"])
 def test_subcommand_help(subcommand: str, capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as exc_info:
         main([subcommand, "--help"])
@@ -38,12 +39,80 @@ def test_subcommand_help(subcommand: str, capsys: pytest.CaptureFixture[str]) ->
     assert f"pyward {subcommand}" in captured.out
 
 
-@pytest.mark.parametrize("subcommand", ["check", "test-rules"])
-def test_subcommand_placeholder(subcommand: str, capsys: pytest.CaptureFixture[str]) -> None:
-    exit_code = main([subcommand])
-    assert exit_code == 0
-    captured = capsys.readouterr()
-    assert "not yet implemented" in captured.out
+def test_presets_cli(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["presets"]) == 0
+    out = capsys.readouterr().out
+    assert "forbid_import_path" in out
+    assert "forbid_call" in out
+    assert "require_contract" in out
+    assert "dead_symbols" in out
+    assert "What pyward CANNOT Check" in out
+
+    assert main(["presets", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert set(payload["presets"].keys()) == {
+        "forbid_import_path",
+        "forbid_call",
+        "require_contract",
+        "dead_symbols",
+    }
+
+
+def test_check_and_test_rules_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "app" / "controllers").mkdir(parents=True)
+    (tmp_path / "app" / "routers").mkdir(parents=True)
+    (tmp_path / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "app" / "controllers" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "app" / "routers" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "app" / "routers" / "orders.py").write_text(
+        "def helper(): ...\n", encoding="utf-8"
+    )
+    (tmp_path / "app" / "controllers" / "orders.py").write_text(
+        "from app.routers.orders import helper\n", encoding="utf-8"
+    )
+
+    rules_file = tmp_path / "rules.yaml"
+    rules_file.write_text(
+        (
+            "id: no-ctrl-to-router\n"
+            "severity: error\n"
+            "preset: forbid_import_path\n"
+            "message: Controllers cannot import routers.\n"
+            "from_modules: app.controllers.**\n"
+            "to_modules: app.routers.**\n"
+            "tests:\n"
+            "  pass:\n"
+            "    - name: clean\n"
+            "      files:\n"
+            '        app/controllers/x.py: "x = 1\\n"\n'
+            "  fail:\n"
+            "    - name: bad\n"
+            "      files:\n"
+            '        app/routers/r.py: "y = 1\\n"\n'
+            '        app/controllers/c.py: "from app.routers.r import y\\n"\n'
+        ),
+        encoding="utf-8",
+    )
+
+    assert main(["test-rules", str(rules_file)]) == 0
+    test_out = capsys.readouterr().out
+    assert "2/2 fixture(s) passed" in test_out
+
+    # Check failing project -> exit code 1
+    assert main(["check", str(tmp_path), "--rules", str(rules_file), "--format", "json"]) == 1
+    check_payload = json.loads(capsys.readouterr().out)
+    assert len(check_payload["diagnostics"]) == 1
+    assert check_payload["diagnostics"][0]["rule_id"] == "no-ctrl-to-router"
+
+    # Check SARIF output
+    assert main(["check", str(tmp_path), "--rules", str(rules_file), "--format", "sarif"]) == 1
+    sarif_payload = json.loads(capsys.readouterr().out)
+    assert sarif_payload["version"] == "2.1.0"
+
+    # Check with --fail-on error when rule is warning? Test passing project -> exit code 0
+    (tmp_path / "app" / "controllers" / "orders.py").write_text("x = 1\n", encoding="utf-8")
+    assert main(["check", str(tmp_path), "--rules", str(rules_file)]) == 0
+    assert "0 violations found" in capsys.readouterr().out
 
 
 def test_facts_cli_end_to_end(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -72,14 +141,17 @@ def test_facts_cli_end_to_end(tmp_path: Path, capsys: pytest.CaptureFixture[str]
     assert rebuilt["cache_misses"] == 2
 
     # Read-only SQL query
-    assert main(
-        [
-            "facts",
-            str(tmp_path),
-            "--sql",
-            "SELECT id FROM symbols WHERE id = 'pkg.mod:greet';",
-            "--json",
-        ]
-    ) == 0
+    assert (
+        main(
+            [
+                "facts",
+                str(tmp_path),
+                "--sql",
+                "SELECT id FROM symbols WHERE id = 'pkg.mod:greet';",
+                "--json",
+            ]
+        )
+        == 0
+    )
     sql_payload = json.loads(capsys.readouterr().out)
     assert sql_payload["rows"] == [{"id": "pkg.mod:greet"}]

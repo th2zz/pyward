@@ -1,0 +1,60 @@
+id: fastapi-mutating-routes-require-auth-sql
+severity: error
+description: "Tier 2 SQL escape-hatch example equivalent to the require_contract rule."
+message: "Mutating FastAPI route handler is missing CurrentUser dependency or auth.require_permission() call."
+query: |
+  SELECT
+      s.id          AS primary_symbol_id,
+      m.file_path   AS file_path,
+      s.line        AS line,
+      s.col         AS col,
+      'Move auth check into a CurrentUser parameter or call app.auth.require_permission(...).' AS hint
+  FROM symbols s
+  JOIN modules m ON m.id = s.module_id
+  JOIN decorators d ON d.target_symbol_id = s.id
+  WHERE d.root_name IN ('router', 'app')
+    AND d.attr_name IN ('post', 'put', 'delete', 'patch')
+    AND NOT EXISTS (
+        SELECT 1 FROM parameters p
+        WHERE p.symbol_id = s.id
+          AND (
+              p.annotation_symbol_id = 'app.auth:CurrentUser'
+              OR p.annotation_expr LIKE '%CurrentUser%'
+          )
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM refs r
+        WHERE r.from_symbol_id = s.id
+          AND r.ref_kind = 'call'
+          AND r.to_symbol_id = 'app.auth:require_permission'
+    );
+tests:
+  pass:
+    - name: authenticated_via_parameter_annotation
+      files:
+        app/__init__.py: ""
+        app/auth.py: |
+          class CurrentUser: ...
+          def require_permission(perm: str): ...
+        app/routers/__init__.py: ""
+        app/routers/orders.py: |
+          from app.auth import CurrentUser
+          @router.post("/orders")
+          def create_order(user: CurrentUser):
+              return {"ok": True}
+  fail:
+    - name: unauthenticated_post_route
+      files:
+        app/__init__.py: ""
+        app/auth.py: |
+          class CurrentUser: ...
+          def require_permission(perm: str): ...
+        app/routers/__init__.py: ""
+        app/routers/orders.py: |
+          @router.post("/orders")
+          def create_order():
+              return {"ok": True}
+      expect:
+        - rule: fastapi-mutating-routes-require-auth-sql
+          file: app/routers/orders.py
+          symbol: create_order

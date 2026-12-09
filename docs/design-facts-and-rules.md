@@ -232,40 +232,33 @@ tests:
 
 ---
 
-### Example 2 — Framework Semantic Invariant (Tier 2 Raw SQL)
+### Example 2 — Framework Semantic Invariant (Tier 1 `require_contract` + Tier 2 SQL Escape Hatch)
 
 > *"Every FastAPI mutating route (`@router.post`, `@router.put`, `@router.delete`, `@router.patch`) must declare a `CurrentUser`-annotated parameter OR call `auth.require_permission`."*
+
+In practice, most semantic invariants do **not** require raw SQL — they are expressed directly using the Tier 1 `require_contract` preset:
 
 ```yaml
 id: fastapi-mutating-routes-require-auth
 severity: error
+preset: require_contract
 message: "Mutating FastAPI route handler is missing CurrentUser dependency or auth.require_permission() call."
-query: |
-  SELECT
-      s.id          AS primary_symbol_id,
-      m.file_path   AS file_path,
-      s.line        AS line,
-      s.col         AS col,
-      'Move auth check into a CurrentUser parameter or call app.auth.require_permission(...).' AS hint
-  FROM symbols s
-  JOIN modules m ON m.id = s.module_id
-  JOIN decorators d ON d.target_symbol_id = s.id
-  WHERE d.root_name IN ('router', 'app')
-    AND d.attr_name IN ('post', 'put', 'delete', 'patch')
-    AND NOT EXISTS (
-        SELECT 1 FROM parameters p
-        WHERE p.symbol_id = s.id
-          AND (
-              p.annotation_symbol_id = 'app.auth:CurrentUser'
-              OR p.annotation_expr LIKE '%CurrentUser%'
-          )
-    )
-    AND NOT EXISTS (
-        SELECT 1 FROM refs r
-        WHERE r.from_symbol_id = s.id
-          AND r.ref_kind = 'call'
-          AND r.to_symbol_id = 'app.auth:require_permission'
-    );
+where:
+  decorated_with:
+    - "router.post"
+    - "router.put"
+    - "router.delete"
+    - "router.patch"
+    - "app.post"
+    - "app.put"
+    - "app.delete"
+    - "app.patch"
+require_any:
+  has_parameter_annotation:
+    - "app.auth:CurrentUser"
+  calls:
+    - "app.auth:require_permission"
+suggest: "Add a `user: CurrentUser` parameter or call `app.auth.require_permission(...)`."
 tests:
   pass:
     - name: authenticated_via_parameter_annotation
@@ -301,6 +294,40 @@ tests:
         - rule: fastapi-mutating-routes-require-auth
           file: app/routers/orders.py
           symbol: create_order
+```
+
+And when an organization needs a truly bespoke multi-join check not covered by Tier 1 presets, the Tier 2 `query:` SQL escape hatch queries the exact same tables:
+
+```yaml
+id: fastapi-mutating-routes-require-auth-sql
+severity: error
+message: "Mutating FastAPI route handler is missing CurrentUser dependency or auth.require_permission() call."
+query: |
+  SELECT
+      s.id          AS primary_symbol_id,
+      m.file_path   AS file_path,
+      s.line        AS line,
+      s.col         AS col,
+      'Move auth check into a CurrentUser parameter or call app.auth.require_permission(...).' AS hint
+  FROM symbols s
+  JOIN modules m ON m.id = s.module_id
+  JOIN decorators d ON d.target_symbol_id = s.id
+  WHERE d.root_name IN ('router', 'app')
+    AND d.attr_name IN ('post', 'put', 'delete', 'patch')
+    AND NOT EXISTS (
+        SELECT 1 FROM parameters p
+        WHERE p.symbol_id = s.id
+          AND (
+              p.annotation_symbol_id = 'app.auth:CurrentUser'
+              OR p.annotation_expr LIKE '%CurrentUser%'
+          )
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM refs r
+        WHERE r.from_symbol_id = s.id
+          AND r.ref_kind = 'call'
+          AND r.to_symbol_id = 'app.auth:require_permission'
+    );
 ```
 
 ---
