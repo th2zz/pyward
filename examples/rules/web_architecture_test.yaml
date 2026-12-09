@@ -1,0 +1,144 @@
+rule_tests:
+  no-routers-from-controllers-or-datasources:
+    pass:
+      - name: type_checking_only_allowed
+        files:
+          src/__init__.py: ""
+          src/routers/__init__.py: ""
+          src/routers/users.py: "def endpoint(): ...\n"
+          src/controllers/__init__.py: ""
+          src/controllers/users.py: |
+            from typing import TYPE_CHECKING
+            if TYPE_CHECKING:
+                from src.routers.users import endpoint
+    fail:
+      - name: controller_reaches_router_via_helper
+        files:
+          src/__init__.py: ""
+          src/routers/__init__.py: ""
+          src/routers/users.py: "def endpoint(): ...\n"
+          src/helpers/__init__.py: ""
+          src/helpers/bridge.py: "from src.routers.users import endpoint\n"
+          src/controllers/__init__.py: ""
+          src/controllers/users.py: "from src.helpers.bridge import endpoint\n"
+        expect:
+          - file: src/controllers/users.py
+            witness_modules:
+              - src.controllers.users
+              - src.helpers.bridge
+              - src.routers.users
+      - name: datasource_imports_router_directly
+        files:
+          src/__init__.py: ""
+          src/routers/__init__.py: ""
+          src/routers/users.py: "def endpoint(): ...\n"
+          src/datasource/__init__.py: ""
+          src/datasource/http.py: "from src.routers.users import endpoint\n"
+        expect:
+          - file: src/datasource/http.py
+            witness_modules:
+              - src.datasource.http
+              - src.routers.users
+
+  restrict-client-libraries-to-datasource:
+    pass:
+      - name: datasource_imports_httpx_and_router_uses_datasource
+        files:
+          src/__init__.py: ""
+          src/datasource/__init__.py: ""
+          src/datasource/http.py: |
+            import httpx
+            def fetch():
+                return httpx.get("https://example.com")
+          src/routers/__init__.py: ""
+          src/routers/users.py: |
+            from src.datasource.http import fetch
+            def list_users():
+                return fetch()
+      - name: router_imports_httpx_error_and_models_imports_cassandra_models
+        files:
+          src/__init__.py: ""
+          src/routers/__init__.py: ""
+          src/routers/users.py: |
+            from httpx import HTTPStatusError
+          src/models/__init__.py: ""
+          src/models/record.py: |
+            from cassandra.cqlengine.models import Model
+    fail:
+      - name: router_imports_httpx_directly
+        files:
+          src/__init__.py: ""
+          src/routers/__init__.py: ""
+          src/routers/users.py: |
+            import httpx
+            def list_users():
+                return httpx.get("https://example.com")
+        expect:
+          - file: src/routers/users.py
+      - name: controller_imports_pulsar_client
+        files:
+          src/__init__.py: ""
+          src/controllers/__init__.py: ""
+          src/controllers/sync.py: |
+            from pulsar import Client
+        expect:
+          - file: src/controllers/sync.py
+
+  centralize-settings-in-datawarehouse-config:
+    pass:
+      - name: config_module_uses_env_and_base_settings
+        files:
+          src/__init__.py: ""
+          src/config/__init__.py: ""
+          src/config/settings.py: |
+            import os
+            from pydantic_settings import BaseSettings
+            class DatawarehouseConfig(BaseSettings):
+                token: str = os.getenv("TOKEN", "")
+                extra: str = os.environ["EXTRA"]
+            datawarehouse_config = DatawarehouseConfig()
+      - name: controller_reads_datawarehouse_config
+        files:
+          src/__init__.py: ""
+          src/config/__init__.py: ""
+          src/config/settings.py: "datawarehouse_config = object()\n"
+          src/controllers/__init__.py: ""
+          src/controllers/jobs.py: |
+            from src.config.settings import datawarehouse_config
+            def run():
+                return datawarehouse_config
+    fail:
+      - name: controller_subscripts_os_environ
+        files:
+          src/__init__.py: ""
+          src/controllers/__init__.py: ""
+          src/controllers/jobs.py: |
+            import os
+            def run():
+                return os.environ["API_KEY"]
+        expect:
+          - file: src/controllers/jobs.py
+            line: 3
+      - name: controller_calls_aliased_getenv
+        files:
+          src/__init__.py: ""
+          src/controllers/__init__.py: ""
+          src/controllers/jobs.py: |
+            from os import getenv as g
+            def run():
+                return g("SECRET")
+        expect:
+          - file: src/controllers/jobs.py
+            line: 3
+      - name: router_subclasses_base_settings
+        files:
+          src/__init__.py: ""
+          src/routers/__init__.py: ""
+          src/routers/admin.py: |
+            from pydantic_settings import BaseSettings
+            class LocalCfg(BaseSettings):
+                pass
+        expect:
+          - file: src/routers/admin.py
+            symbol: LocalCfg
+            line: 2

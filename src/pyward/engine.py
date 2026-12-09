@@ -164,7 +164,201 @@ def _eval_forbid_import_path(
     return diagnostics
 
 
-def _eval_forbid_call(
+def _import_matches_targets(
+    to_mod: str,
+    imported_name: str | None,
+    target_sym: str | None,
+    patterns: Sequence[str],
+) -> bool:
+    if match_any(to_mod, patterns, match_module):
+        return True
+    if imported_name and imported_name != "*":
+        if match_any(f"{to_mod}.{imported_name}", patterns, match_module):
+            return True
+    if target_sym and match_any(target_sym, patterns, match_symbol):
+        return True
+    return False
+
+
+def _import_is_allowed_symbol(
+    to_mod: str,
+    imported_name: str | None,
+    target_sym: str | None,
+    allow_symbols: Sequence[str],
+) -> bool:
+    if not allow_symbols:
+        return False
+    sym_candidates: list[str] = []
+    if target_sym:
+        sym_candidates.append(target_sym)
+    if imported_name and imported_name != "*":
+        sym_candidates.append(f"{to_mod}:{imported_name}")
+    if any(match_any(cand, allow_symbols, match_symbol) for cand in sym_candidates):
+        return True
+
+    mod_candidates = [to_mod]
+    if imported_name and imported_name != "*":
+        mod_candidates.append(f"{to_mod}.{imported_name}")
+    return any(match_any(cand, allow_symbols, match_module) for cand in mod_candidates)
+
+
+def _eval_restrict_import(
+    store: FactStore,
+    snippets: _SnippetReader,
+    rule: RuleSpec,
+) -> list[Diagnostic]:
+    cfg = rule.config
+    targets: list[str] = cfg["targets"]
+    allow_in: list[str] = cfg["allow_in"]
+    allow_symbols: list[str] = cfg["allow_symbols"]
+    mode: str = cfg["mode"]
+    ignore_tc: bool = cfg["ignore_type_checking"]
+    ignore_lazy: bool = cfg["ignore_lazy"]
+
+    where_clauses: list[str] = []
+    if ignore_tc:
+        where_clauses.append("i.is_type_checking = 0")
+    if ignore_lazy:
+        where_clauses.append("i.is_lazy = 0")
+    where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+
+    _, edge_rows = store.query(
+        f"""
+        SELECT i.from_module_id, i.to_module_id, i.imported_name, i.target_symbol_id,
+               i.is_internal, m.file_path, i.line, i.col
+        FROM imports i
+        JOIN modules m ON m.id = i.from_module_id
+        {where_sql}
+        ORDER BY m.file_path, i.line, i.col;
+        """
+    )
+
+    diagnostics: list[Diagnostic] = []
+
+    if mode == "direct":
+        for from_mod, to_mod, imp_name, target_sym, _is_int, fpath, line, col in edge_rows:
+            f_mod = str(from_mod)
+            if match_any(f_mod, allow_in, match_module):
+                continue
+            t_mod = str(to_mod)
+            i_name = str(imp_name) if imp_name is not None else None
+            t_sym = str(target_sym) if target_sym is not None else None
+            if not _import_matches_targets(t_mod, i_name, t_sym, targets):
+                continue
+            if _import_is_allowed_symbol(t_mod, i_name, t_sym, allow_symbols):
+                continue
+
+            f_path = str(fpath)
+            line_no = int(line)
+            col_no = int(col)
+            diagnostics.append(
+                Diagnostic(
+                    rule_id=rule.id,
+                    severity=rule.severity,
+                    confidence="high",
+                    message=rule.message,
+                    primary_location=Location(
+                        file=f_path,
+                        line=line_no,
+                        col=col_no,
+                        symbol=f_mod,
+                    ),
+                    witness_path=[
+                        WitnessHop(
+                            hop=1,
+                            kind="import",
+                            from_module=f_mod,
+                            to_module=t_mod,
+                            file=f_path,
+                            line=line_no,
+                            col=col_no,
+                            snippet=snippets.line(f_path, line_no),
+                        )
+                    ],
+                    suggested_fix=rule.suggest,
+                )
+            )
+        return diagnostics
+
+    # Transitive mode: walk internal imports without crossing into `allow_in` modules.
+    _, mod_rows = store.query("SELECT id FROM modules ORDER BY id;")
+    all_modules = [str(r[0]) for r in mod_rows]
+
+    adj: dict[str, list[tuple[str, str | None, str | None, bool, str, int, int]]] = {}
+    for from_mod, to_mod, imp_name, target_sym, is_int, fpath, line, col in edge_rows:
+        adj.setdefault(str(from_mod), []).append(
+            (
+                str(to_mod),
+                str(imp_name) if imp_name is not None else None,
+                str(target_sym) if target_sym is not None else None,
+                bool(is_int),
+                str(fpath),
+                int(line),
+                int(col),
+            )
+        )
+
+    for start_mod in all_modules:
+        if match_any(start_mod, allow_in, match_module):
+            continue
+        visited: set[str] = {start_mod}
+        queue: deque[tuple[str, list[tuple[str, str, str, int, int]]]] = deque([(start_mod, [])])
+        reported: set[tuple[str, str | None]] = set()
+
+        while queue:
+            cur_mod, path = queue.popleft()
+            for to_mod, imp_name, target_sym, is_int, fpath, line, col in adj.get(cur_mod, []):
+                new_path = [*path, (cur_mod, to_mod, fpath, line, col)]
+                if _import_matches_targets(to_mod, imp_name, target_sym, targets):
+                    if _import_is_allowed_symbol(to_mod, imp_name, target_sym, allow_symbols):
+                        continue
+                    key = (to_mod, imp_name)
+                    if key not in reported:
+                        reported.add(key)
+                        first = new_path[0]
+                        hops = [
+                            WitnessHop(
+                                hop=idx,
+                                kind="import",
+                                from_module=hf,
+                                to_module=ht,
+                                file=hfile,
+                                line=hline,
+                                col=hcol,
+                                snippet=snippets.line(hfile, hline),
+                            )
+                            for idx, (hf, ht, hfile, hline, hcol) in enumerate(new_path, start=1)
+                        ]
+                        diagnostics.append(
+                            Diagnostic(
+                                rule_id=rule.id,
+                                severity=rule.severity,
+                                confidence="high",
+                                message=rule.message,
+                                primary_location=Location(
+                                    file=first[2],
+                                    line=first[3],
+                                    col=first[4],
+                                    symbol=start_mod,
+                                ),
+                                witness_path=hops,
+                                suggested_fix=rule.suggest,
+                            )
+                        )
+                    continue
+
+                if (
+                    is_int
+                    and not match_any(to_mod, allow_in, match_module)
+                    and to_mod not in visited
+                ):
+                    visited.add(to_mod)
+                    queue.append((to_mod, new_path))
+
+    return diagnostics
+
+
+def _eval_forbid_usage(
     store: FactStore,
     snippets: _SnippetReader,
     rule: RuleSpec,
@@ -173,64 +367,137 @@ def _eval_forbid_call(
     target_patterns: list[str] = cfg["target_symbols"]
     allow_modules: list[str] = cfg["allow_in_modules"]
     forbid_modules: list[str] = cfg["forbid_in_modules"]
-
-    _, rows = store.query(
-        """
-        SELECT r.from_module_id, r.from_symbol_id, r.to_symbol_id, r.raw_expr,
-               m.file_path, r.line, r.col
-        FROM refs r
-        JOIN modules m ON m.id = r.from_module_id
-        WHERE r.ref_kind = 'call'
-        ORDER BY m.file_path, r.line, r.col;
-        """
-    )
+    kinds: list[str] = cfg.get("kinds", ["call"])
 
     diagnostics: list[Diagnostic] = []
-    for from_mod, from_sym, to_sym, raw_expr, file_path, line, col in rows:
-        mod_id = str(from_mod)
-        if allow_modules and match_any(mod_id, allow_modules, match_module):
-            continue
-        if forbid_modules and not match_any(mod_id, forbid_modules, match_module):
-            continue
+    seen: set[tuple[str, int, int, str]] = set()
 
-        candidate = str(to_sym) if to_sym is not None else str(raw_expr)
-        matched = match_any(candidate, target_patterns, match_symbol) or (
-            to_sym is None and match_any(str(raw_expr), target_patterns, match_symbol)
+    if "inherits" in kinds:
+        _, inh_rows = store.query(
+            """
+            SELECT s.module_id, inh.class_symbol_id, inh.base_symbol_id, inh.base_expr,
+                   m.file_path, inh.line, inh.col
+            FROM inherits inh
+            JOIN symbols s ON s.id = inh.class_symbol_id
+            JOIN modules m ON m.id = s.module_id
+            ORDER BY m.file_path, inh.line, inh.col;
+            """
         )
-        if not matched:
-            continue
+        for from_mod, cls_sym, base_sym, base_expr, file_path, line, col in inh_rows:
+            mod_id = str(from_mod)
+            if allow_modules and match_any(mod_id, allow_modules, match_module):
+                continue
+            if forbid_modules and not match_any(mod_id, forbid_modules, match_module):
+                continue
 
-        target_mod = candidate.split(":", 1)[0]
-        f_path = str(file_path)
-        line_no = int(line)
-        col_no = int(col)
-        diagnostics.append(
-            Diagnostic(
-                rule_id=rule.id,
-                severity=rule.severity,
-                confidence="high",
-                message=rule.message,
-                primary_location=Location(
-                    file=f_path,
-                    line=line_no,
-                    col=col_no,
-                    symbol=str(from_sym),
-                ),
-                witness_path=[
-                    WitnessHop(
-                        hop=1,
-                        kind="call",
-                        from_module=mod_id,
-                        to_module=target_mod,
+            candidate = str(base_sym) if base_sym is not None else str(base_expr)
+            matched = match_any(candidate, target_patterns, match_symbol) or (
+                base_sym is None and match_any(str(base_expr), target_patterns, match_symbol)
+            )
+            if not matched:
+                continue
+
+            f_path = str(file_path)
+            line_no = int(line)
+            col_no = int(col)
+            dedup_key = (f_path, line_no, col_no, candidate)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+
+            target_mod = candidate.split(":", 1)[0]
+            diagnostics.append(
+                Diagnostic(
+                    rule_id=rule.id,
+                    severity=rule.severity,
+                    confidence="high",
+                    message=rule.message,
+                    primary_location=Location(
                         file=f_path,
                         line=line_no,
                         col=col_no,
-                        snippet=snippets.line(f_path, line_no),
-                    )
-                ],
-                suggested_fix=rule.suggest,
+                        symbol=str(cls_sym),
+                    ),
+                    witness_path=[
+                        WitnessHop(
+                            hop=1,
+                            kind="inherits",
+                            from_module=mod_id,
+                            to_module=target_mod,
+                            file=f_path,
+                            line=line_no,
+                            col=col_no,
+                            snippet=snippets.line(f_path, line_no),
+                        )
+                    ],
+                    suggested_fix=rule.suggest,
+                )
             )
+
+    ref_kinds = [k for k in kinds if k != "inherits"]
+    if ref_kinds:
+        placeholders = ", ".join(f"'{k}'" for k in ref_kinds)
+        _, rows = store.query(
+            f"""
+            SELECT r.from_module_id, r.from_symbol_id, r.to_symbol_id, r.raw_expr,
+                   r.ref_kind, m.file_path, r.line, r.col
+            FROM refs r
+            JOIN modules m ON m.id = r.from_module_id
+            WHERE r.ref_kind IN ({placeholders})
+            ORDER BY m.file_path, r.line, r.col;
+            """
         )
+
+        for from_mod, from_sym, to_sym, raw_expr, ref_kind, file_path, line, col in rows:
+            mod_id = str(from_mod)
+            if allow_modules and match_any(mod_id, allow_modules, match_module):
+                continue
+            if forbid_modules and not match_any(mod_id, forbid_modules, match_module):
+                continue
+
+            candidate = str(to_sym) if to_sym is not None else str(raw_expr)
+            matched = match_any(candidate, target_patterns, match_symbol) or (
+                to_sym is None and match_any(str(raw_expr), target_patterns, match_symbol)
+            )
+            if not matched:
+                continue
+
+            f_path = str(file_path)
+            line_no = int(line)
+            col_no = int(col)
+            dedup_key = (f_path, line_no, col_no, candidate)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+
+            target_mod = candidate.split(":", 1)[0]
+            diagnostics.append(
+                Diagnostic(
+                    rule_id=rule.id,
+                    severity=rule.severity,
+                    confidence="high",
+                    message=rule.message,
+                    primary_location=Location(
+                        file=f_path,
+                        line=line_no,
+                        col=col_no,
+                        symbol=str(from_sym),
+                    ),
+                    witness_path=[
+                        WitnessHop(
+                            hop=1,
+                            kind=str(ref_kind),
+                            from_module=mod_id,
+                            to_module=target_mod,
+                            file=f_path,
+                            line=line_no,
+                            col=col_no,
+                            snippet=snippets.line(f_path, line_no),
+                        )
+                    ],
+                    suggested_fix=rule.suggest,
+                )
+            )
 
     return diagnostics
 
@@ -833,8 +1100,10 @@ def evaluate_rule(store: FactStore, root: Path, rule: RuleSpec) -> list[Diagnost
         return _eval_sql_query(store, rule)
     if rule.preset == "forbid_import_path":
         return _eval_forbid_import_path(store, snippets, rule)
-    if rule.preset == "forbid_call":
-        return _eval_forbid_call(store, snippets, rule)
+    if rule.preset == "restrict_import":
+        return _eval_restrict_import(store, snippets, rule)
+    if rule.preset in {"forbid_usage", "forbid_call"}:
+        return _eval_forbid_usage(store, snippets, rule)
     if rule.preset == "require_contract":
         return _eval_require_contract(store, snippets, rule)
     if rule.preset == "dead_symbols":

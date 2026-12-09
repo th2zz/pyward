@@ -52,7 +52,8 @@ def test_presets_cli(capsys: pytest.CaptureFixture[str]) -> None:
     payload = json.loads(capsys.readouterr().out)
     assert set(payload["presets"].keys()) == {
         "forbid_import_path",
-        "forbid_call",
+        "restrict_import",
+        "forbid_usage",
         "require_contract",
         "dead_symbols",
     }
@@ -113,6 +114,14 @@ def test_check_and_test_rules_cli(tmp_path: Path, capsys: pytest.CaptureFixture[
     (tmp_path / "app" / "controllers" / "orders.py").write_text("x = 1\n", encoding="utf-8")
     assert main(["check", str(tmp_path), "--rules", str(rules_file)]) == 0
     assert "0 violations found" in capsys.readouterr().out
+
+
+def test_test_rules_cli_companion_file(capsys: pytest.CaptureFixture[str]) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    web_rules = repo_root / "examples" / "rules" / "web_architecture.yaml"
+    assert main(["test-rules", str(web_rules)]) == 0
+    out = capsys.readouterr().out
+    assert "across 3 rule(s)." in out
 
 
 def test_facts_cli_end_to_end(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

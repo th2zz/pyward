@@ -331,7 +331,7 @@ def _run_presets(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2))
         return 0
 
-    print("pyward Tier 1 YAML Presets:\n")
+    print("pyward Tier 1 Rule Kinds (`kind:` / `preset:`):\n")
     for name, info in PRESET_CAPABILITIES.items():
         print(f"  * {name}: {info['summary']}")
         if info["required"]:
@@ -342,6 +342,7 @@ def _run_presets(args: argparse.Namespace) -> int:
             print(f"      where keys: {', '.join(info['where_keys'])}")
         if "clause_keys" in info:
             print(f"      clause keys: {', '.join(info['clause_keys'])}")
+    print("\n  (Legacy alias: `forbid_call` -> `forbid_usage` with `kinds: [call]`)")
 
     print("\nTier 2 Escape Hatch:")
     print(f"  * {payload['tier2_escape_hatch']}")

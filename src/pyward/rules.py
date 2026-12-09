@@ -10,19 +10,41 @@ import yaml
 
 VALID_SEVERITIES: frozenset[str] = frozenset({"error", "warning", "info"})
 VALID_CONFIDENCES: frozenset[str] = frozenset({"high", "medium", "low"})
+VALID_USAGE_KINDS: tuple[str, ...] = ("call", "attribute", "load", "inherits")
+VALID_RESTRICT_MODES: frozenset[str] = frozenset({"direct", "transitive"})
 
 PRESET_CAPABILITIES: dict[str, dict[str, Any]] = {
     "forbid_import_path": {
         "summary": "Forbid direct or transitive module import paths and report witness hops.",
-        "required": ["from_modules", "to_modules"],
+        "required": ["from (or from_modules)", "to (or to_modules)"],
         "optional": ["ignore_type_checking", "ignore_lazy", "suggest"],
     },
-    "forbid_call": {
+    "restrict_import": {
         "summary": (
-            "Forbid calls to resolved symbols (catching aliases and __init__.py re-exports)."
+            "Restrict imports of internal or third-party libraries to allowed modules, "
+            "with optional symbol exemptions."
         ),
-        "required": ["target_symbols"],
-        "optional": ["allow_in_modules", "forbid_in_modules", "suggest"],
+        "required": ["targets", "allow_in"],
+        "optional": [
+            "allow_symbols",
+            "mode (direct | transitive)",
+            "ignore_type_checking",
+            "ignore_lazy",
+            "suggest",
+        ],
+    },
+    "forbid_usage": {
+        "summary": (
+            "Forbid calls, attributes, loads, and class inheritance of resolved symbols "
+            "(generalizes `forbid_call` across aliases and __init__.py re-exports)."
+        ),
+        "required": ["targets (or target_symbols)"],
+        "optional": [
+            "allow_in (or allow_in_modules)",
+            "forbid_in (or forbid_in_modules)",
+            "kinds (call, attribute, load, inherits)",
+            "suggest",
+        ],
     },
     "require_contract": {
         "summary": "Enforce semantic contracts on symbols selected by `where`.",
@@ -63,8 +85,8 @@ PRESET_CAPABILITIES: dict[str, dict[str, Any]] = {
 CAPABILITY_BOUNDARIES: dict[str, list[str]] = {
     "can_check": [
         "Transitive module import paths (with TYPE_CHECKING and lazy-import filtering)",
-        "Resolved symbol calls across local aliases and __init__.py re-exports",
-        "Class inheritance hierarchies (transitive inherits_from and self/cls dispatch)",
+        "Library encapsulation boundaries (direct or transitive, with allow_symbols)",
+        "Resolved symbol usage across aliases, re-exports, & inheritance (call/attribute/load)",
         "Decorator & callable parameter contracts (annotations, Depends defaults)",
         "Entry-point reachability & dead symbols with dynamic_escapes confidence",
         "Custom multi-table joins over the 9 fact tables via read-only Tier 2 SQL (query:)",
@@ -83,6 +105,7 @@ _TOP_LEVEL_META_KEYS = {
     "severity",
     "message",
     "description",
+    "kind",
     "preset",
     "config",
     "query",
@@ -92,15 +115,39 @@ _TOP_LEVEL_META_KEYS = {
 
 _PRESET_ALLOWED_KEYS: dict[str, set[str]] = {
     "forbid_import_path": {
+        "from",
         "from_modules",
+        "to",
         "to_modules",
         "ignore_type_checking",
         "ignore_lazy",
         "suggest",
     },
-    "forbid_call": {
+    "restrict_import": {
+        "targets",
+        "allow_in",
+        "allow_symbols",
+        "mode",
+        "ignore_type_checking",
+        "ignore_lazy",
+        "suggest",
+    },
+    "forbid_usage": {
+        "targets",
         "target_symbols",
+        "allow_in",
         "allow_in_modules",
+        "forbid_in",
+        "forbid_in_modules",
+        "kinds",
+        "suggest",
+    },
+    "forbid_call": {
+        "targets",
+        "target_symbols",
+        "allow_in",
+        "allow_in_modules",
+        "forbid_in",
         "forbid_in_modules",
         "suggest",
     },
@@ -331,15 +378,21 @@ def validate_rule_dict(raw: dict[str, Any], source_path: str | None = None) -> R
     if description is not None and not isinstance(description, str):
         raise RuleValidationError(f"Rule '{rule_id}': 'description' must be a string.")
 
-    preset = raw.get("preset")
+    kind_val = raw.get("kind")
+    preset_val = raw.get("preset")
+    if kind_val is not None and preset_val is not None:
+        raise RuleValidationError(
+            f"Rule '{rule_id}': specify either 'kind' or 'preset', not both."
+        )
+    preset = kind_val if kind_val is not None else preset_val
     query = raw.get("query")
     if preset is not None and query is not None:
         raise RuleValidationError(
-            f"Rule '{rule_id}': 'preset' and 'query' are mutually exclusive."
+            f"Rule '{rule_id}': 'kind'/'preset' and 'query' are mutually exclusive."
         )
     if preset is None and query is None:
         raise RuleValidationError(
-            f"Rule '{rule_id}': must specify either 'preset' (Tier 1) or 'query' (Tier 2 SQL)."
+            f"Rule '{rule_id}': must specify either 'kind' (Tier 1) or 'query' (Tier 2 SQL)."
         )
 
     tests = _parse_tests(raw.get("tests"), rule_id)
@@ -427,36 +480,98 @@ def validate_rule_dict(raw: dict[str, Any], source_path: str | None = None) -> R
     )
 
 
+def _pick_alias(
+    cfg: dict[str, Any],
+    short_key: str,
+    long_key: str,
+    rule_id: str,
+    *,
+    required: bool = False,
+    preset: str = "",
+) -> Any:
+    has_short = short_key in cfg
+    has_long = long_key in cfg
+    if has_short and has_long:
+        raise RuleValidationError(
+            f"Rule '{rule_id}': specify either '{short_key}' or '{long_key}', not both."
+        )
+    if has_short:
+        return cfg[short_key]
+    if has_long:
+        return cfg[long_key]
+    if required:
+        raise RuleValidationError(
+            f"Rule '{rule_id}': '{preset}' requires '{short_key}' (or '{long_key}')."
+        )
+    return None
+
+
 def _normalize_preset_config(
     preset: str, cfg: dict[str, Any], rule_id: str
 ) -> dict[str, Any]:
     if preset == "forbid_import_path":
-        if "from_modules" not in cfg or "to_modules" not in cfg:
-            raise RuleValidationError(
-                f"Rule '{rule_id}': 'forbid_import_path' requires 'from_modules' and 'to_modules'."
-            )
+        raw_from = _pick_alias(
+            cfg, "from", "from_modules", rule_id, required=True, preset=preset
+        )
+        raw_to = _pick_alias(cfg, "to", "to_modules", rule_id, required=True, preset=preset)
         return {
-            "from_modules": _as_str_list(cfg["from_modules"], "from_modules", rule_id),
-            "to_modules": _as_str_list(cfg["to_modules"], "to_modules", rule_id),
+            "from_modules": _as_str_list(raw_from, "from", rule_id),
+            "to_modules": _as_str_list(raw_to, "to", rule_id),
             "ignore_type_checking": _as_bool(
                 cfg.get("ignore_type_checking", True), "ignore_type_checking", rule_id
             ),
             "ignore_lazy": _as_bool(cfg.get("ignore_lazy", False), "ignore_lazy", rule_id),
         }
 
-    if preset == "forbid_call":
-        if "target_symbols" not in cfg:
+    if preset == "restrict_import":
+        if "targets" not in cfg or "allow_in" not in cfg:
             raise RuleValidationError(
-                f"Rule '{rule_id}': 'forbid_call' requires 'target_symbols'."
+                f"Rule '{rule_id}': 'restrict_import' requires 'targets' and 'allow_in'."
+            )
+        mode = cfg.get("mode", "direct")
+        if mode not in VALID_RESTRICT_MODES:
+            raise RuleValidationError(
+                f"Rule '{rule_id}': invalid restrict_import mode '{mode}'. "
+                f"Allowed: {sorted(VALID_RESTRICT_MODES)}."
             )
         return {
-            "target_symbols": _as_str_list(cfg["target_symbols"], "target_symbols", rule_id),
-            "allow_in_modules": _as_str_list(
-                cfg.get("allow_in_modules", []), "allow_in_modules", rule_id
+            "targets": _as_str_list(cfg["targets"], "targets", rule_id),
+            "allow_in": _as_str_list(cfg["allow_in"], "allow_in", rule_id),
+            "allow_symbols": _as_str_list(
+                cfg.get("allow_symbols", []), "allow_symbols", rule_id
             ),
-            "forbid_in_modules": _as_str_list(
-                cfg.get("forbid_in_modules", []), "forbid_in_modules", rule_id
+            "mode": mode,
+            "ignore_type_checking": _as_bool(
+                cfg.get("ignore_type_checking", True), "ignore_type_checking", rule_id
             ),
+            "ignore_lazy": _as_bool(cfg.get("ignore_lazy", False), "ignore_lazy", rule_id),
+        }
+
+    if preset in {"forbid_usage", "forbid_call"}:
+        raw_targets = _pick_alias(
+            cfg, "targets", "target_symbols", rule_id, required=True, preset=preset
+        )
+        raw_allow = _pick_alias(cfg, "allow_in", "allow_in_modules", rule_id)
+        raw_forbid = _pick_alias(cfg, "forbid_in", "forbid_in_modules", rule_id)
+        if preset == "forbid_call":
+            kinds = ["call"]
+        else:
+            kinds = _as_str_list(cfg.get("kinds", list(VALID_USAGE_KINDS)), "kinds", rule_id)
+            invalid_kinds = set(kinds) - set(VALID_USAGE_KINDS)
+            if invalid_kinds or not kinds:
+                raise RuleValidationError(
+                    f"Rule '{rule_id}': invalid kinds {sorted(invalid_kinds)}. "
+                    f"Allowed: {list(VALID_USAGE_KINDS)}."
+                )
+        return {
+            "target_symbols": _as_str_list(raw_targets, "targets", rule_id),
+            "allow_in_modules": (
+                _as_str_list(raw_allow, "allow_in", rule_id) if raw_allow is not None else []
+            ),
+            "forbid_in_modules": (
+                _as_str_list(raw_forbid, "forbid_in", rule_id) if raw_forbid is not None else []
+            ),
+            "kinds": kinds,
         }
 
     if preset == "require_contract":
@@ -548,8 +663,8 @@ def _normalize_preset_config(
     raise RuleValidationError(f"Rule '{rule_id}': unsupported preset '{preset}'.")
 
 
-def load_rules_from_file(file_path: Path) -> list[RuleSpec]:
-    """Load and validate one or more rules from a YAML file."""
+def _load_yaml_bundle(file_path: Path) -> tuple[list[RuleSpec], dict[str, RuleTests]]:
+    """Load rules and/or companion ``rule_tests`` mappings from a single YAML file."""
     try:
         content = file_path.read_text(encoding="utf-8")
         parsed = yaml.safe_load(content)
@@ -557,9 +672,24 @@ def load_rules_from_file(file_path: Path) -> list[RuleSpec]:
         raise RuleValidationError(f"{file_path}: failed to load YAML: {exc}") from exc
 
     if parsed is None:
-        return []
+        return [], {}
     if not isinstance(parsed, dict):
         raise RuleValidationError(f"{file_path}: top-level YAML must be a mapping.")
+
+    if "rule_tests" in parsed:
+        extra_keys = set(parsed.keys()) - {"rule_tests"}
+        if extra_keys:
+            raise RuleValidationError(
+                f"{file_path}: companion test file may only contain 'rule_tests', "
+                f"found {sorted(extra_keys)}."
+            )
+        raw_map = parsed["rule_tests"]
+        if not isinstance(raw_map, dict):
+            raise RuleValidationError(f"{file_path}: 'rule_tests' must map rule IDs to tests.")
+        test_map: dict[str, RuleTests] = {}
+        for rid, raw_t in raw_map.items():
+            test_map[str(rid)] = _parse_tests(raw_t, str(rid))
+        return [], test_map
 
     if "rules" in parsed:
         extra_keys = set(parsed.keys()) - {"rules"}
@@ -571,20 +701,62 @@ def load_rules_from_file(file_path: Path) -> list[RuleSpec]:
         raw_list = parsed["rules"]
         if not isinstance(raw_list, list):
             raise RuleValidationError(f"{file_path}: 'rules' must be a list.")
-        return [validate_rule_dict(item, source_path=str(file_path)) for item in raw_list]
+        return [validate_rule_dict(item, source_path=str(file_path)) for item in raw_list], {}
 
-    return [validate_rule_dict(parsed, source_path=str(file_path))]
+    return [validate_rule_dict(parsed, source_path=str(file_path))], {}
 
 
-def load_rules(path: Path) -> list[RuleSpec]:
+def load_rules_from_file(file_path: Path) -> list[RuleSpec]:
+    """Load and validate one or more rules from a single YAML file."""
+    rules, test_map = _load_yaml_bundle(file_path)
+    if test_map and not rules:
+        raise RuleValidationError(
+            f"{file_path}: contains 'rule_tests' without rule definitions; "
+            "pass its directory or the rules YAML file."
+        )
+    return rules
+
+
+def _merge_companion_tests(rules: list[RuleSpec], test_maps: list[dict[str, RuleTests]]) -> None:
+    rules_by_id = {rule.id: rule for rule in rules}
+    for test_map in test_maps:
+        for rule_id, companion_tests in test_map.items():
+            target_rule = rules_by_id.get(rule_id)
+            if target_rule is None:
+                raise RuleValidationError(
+                    f"Companion 'rule_tests' references unknown rule id '{rule_id}'."
+                )
+            target_rule.tests.pass_cases.extend(companion_tests.pass_cases)
+            target_rule.tests.fail_cases.extend(companion_tests.fail_cases)
+
+
+def load_rules(path: Path, include_companion_tests: bool = True) -> list[RuleSpec]:
     """Load rules from a YAML file or recursively from a directory."""
+    rules: list[RuleSpec] = []
+    test_maps: list[dict[str, RuleTests]] = []
+
     if path.is_file():
-        rules = load_rules_from_file(path)
+        file_rules, file_tests = _load_yaml_bundle(path)
+        if file_tests and not file_rules:
+            raise RuleValidationError(
+                f"{path}: contains 'rule_tests' without rule definitions; "
+                "pass its directory or the rules YAML file."
+            )
+        rules.extend(file_rules)
+        if include_companion_tests:
+            for suffix in (".yaml", ".yml"):
+                sibling = path.with_name(f"{path.stem}_test{suffix}")
+                if sibling.is_file():
+                    _, sib_tests = _load_yaml_bundle(sibling)
+                    if sib_tests:
+                        test_maps.append(sib_tests)
     elif path.is_dir():
         yaml_files = sorted([*path.rglob("*.yaml"), *path.rglob("*.yml")])
-        rules = []
         for yf in yaml_files:
-            rules.extend(load_rules_from_file(yf))
+            file_rules, file_tests = _load_yaml_bundle(yf)
+            rules.extend(file_rules)
+            if include_companion_tests and file_tests:
+                test_maps.append(file_tests)
     else:
         raise RuleValidationError(f"Rules path does not exist: {path}")
 
@@ -593,4 +765,6 @@ def load_rules(path: Path) -> list[RuleSpec]:
         if rule.id in seen_ids:
             raise RuleValidationError(f"Duplicate rule id '{rule.id}' found.")
         seen_ids.add(rule.id)
+
+    _merge_companion_tests(rules, test_maps)
     return rules
