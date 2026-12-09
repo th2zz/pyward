@@ -1,14 +1,14 @@
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
 
 [project]
 name = "pyward"
-version = "0.1.1"
+version = "0.2.0"
 description = "Cross-file semantic and architectural custom rule engine for Python"
 readme = "README.md"
 license = { file = "LICENSE" }
-requires-python = ">=3.11"
+requires-python = ">=3.8"
 authors = [
     { name = "th2zz" },
 ]
@@ -18,6 +18,7 @@ keywords = [
     "architecture",
     "dead-code",
     "python",
+    "rust",
     "ai-agents",
     "guardrails",
 ]
@@ -28,15 +29,17 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
     "Topic :: Software Development :: Quality Assurance",
     "Topic :: Software Development :: Testing",
 ]
-dependencies = [
-    "pyyaml>=6.0",
-]
+dependencies = []
 
 [project.urls]
 Homepage = "https://github.com/th2zz/pyward"
@@ -44,24 +47,7 @@ Repository = "https://github.com/th2zz/pyward"
 Issues = "https://github.com/th2zz/pyward/issues"
 Changelog = "https://github.com/th2zz/pyward/blob/main/CHANGELOG.md"
 
-[project.scripts]
-pyward = "pyward.cli:main"
-
-[dependency-groups]
-dev = [
-    "pytest>=8.0",
-    "ruff>=0.8",
-]
-
-[tool.hatch.build.targets.wheel]
-packages = ["src/pyward"]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-
-[tool.ruff]
-line-length = 100
-target-version = "py311"
-
-[tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B"]
+[tool.maturin]
+bindings = "bin"
+manifest-path = "crates/pyward-cli/Cargo.toml"
+strip = true

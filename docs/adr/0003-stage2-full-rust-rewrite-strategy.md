@@ -28,6 +28,9 @@ Four architectural choices needed resolution before Stage 2:
    - Keep `pyward` installable with `uvx pyward`, `pip install pyward`, and `.pre-commit-hooks.yaml` with no Rust toolchain required on user machines.
 5. **Black-box golden conformance:**
    - Keep Stage 1's entire YAML rule spec, CLI flags/exit codes, JSON/SARIF schemas, pytest CLI behavior, and `test-rules` fixture suite as the strict conformance oracle for Stage 2.
+6. **Complete retirement of the Stage 1 Python implementation at R5 cutover:**
+   - `src/pyward/` and Python-internal unit tests remain during R1–R4 strictly as a temporary differential-testing oracle.
+   - Once R5 conformance parity and `maturin` (`bindings = "bin"`) packaging pass, completely delete `src/pyward/` (and obsolete Python-internal tests, Ruff/hatch build config, and Python-only CI/hook targets), convert `pyproject.toml` to `maturin` binary-wheel builds, snapshot any remaining parity fixtures into self-contained Rust golden tests, and promote `crates/` as the **sole source of truth** for `v0.2.0+`.
 
 ## Consequences
 

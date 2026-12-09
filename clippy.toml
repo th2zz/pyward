@@ -1,0 +1,15 @@
+disallowed-methods = [
+    { path = "std::panic::catch_unwind", reason = "Prohibited by Google Rust Style Guide in first-party code" },
+]
+
+disallowed-types = [
+    { path = "std::rc::Rc", reason = "Prefer unique ownership and borrowing over reference counting." },
+    { path = "std::rc::Weak", reason = "Prefer unique ownership and borrowing over reference-counted graphs." },
+    { path = "std::sync::Arc", reason = "Prefer unique ownership/borrowing or rayon map/collect; justify with #[expect(clippy::disallowed_types, reason = ...)] if cross-thread sharing is required." },
+    { path = "std::sync::Weak", reason = "Prefer unique ownership and borrowing over reference-counted graphs." },
+    { path = "std::cell::RefCell", reason = "Do not use interior mutability to bypass the borrow checker; restructure ownership." },
+    { path = "std::cell::Cell", reason = "Do not use interior mutability to bypass the borrow checker; restructure ownership." },
+    { path = "std::cell::UnsafeCell", reason = "Do not use interior mutability to bypass the borrow checker." },
+    { path = "std::sync::Mutex", reason = "Avoid shared mutable state; prefer owned data-parallel rayon pipelines." },
+    { path = "std::sync::RwLock", reason = "Avoid shared mutable state; prefer owned data-parallel rayon pipelines." },
+]

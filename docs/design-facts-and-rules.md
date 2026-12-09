@@ -1,4 +1,4 @@
-# Fact Schema & Rule Engine Design (Stage 1)
+# Fact Schema & Rule Engine Design
 
 `pyward` models a Python codebase as a **small, normalized relational database** of cross-file semantic facts. Every built-in check (dead code, transitive import boundaries) and every user- or agent-authored custom rule queries the **same 10 fact tables** plus a derived `entrypoints` relation.
 
@@ -15,7 +15,7 @@ Python files ──► Fact Extractor (per-file AST + cross-file resolver, cache
                       ├──► Entry-Point Packs ──► entrypoints(symbol_id, reason, pack)
                       │
                       ▼
-               Rule Evaluator (Tier 1 YAML presets -> SQL/CTEs, or Tier 2 raw SQL)
+               Rule Evaluator (Tier 1 native Rust evaluators, or Tier 2 raw SQL)
                       │
                       ▼
                Witness Path Builder + Diff Filter (--diff) ──► text / json / sarif
@@ -252,7 +252,7 @@ tests:
             - app.routers.orders
 ```
 
-*How it compiles:* A recursive CTE over `imports` (`WHERE is_internal = 1 AND is_type_checking = 0`) performs a BFS from modules matching `from_modules` to modules matching `to_modules`, returning the shortest hop chain with exact `line:col` for each edge.
+*How it evaluates:* A native BFS over internal `imports` (`WHERE is_internal = 1 AND is_type_checking = 0`) traverses from modules matching `from_modules` to modules matching `to_modules`, returning the shortest hop chain with exact `line:col` for each edge.
 
 ---
 
@@ -468,7 +468,7 @@ When invoked with `--format json`, `pyward` emits a deterministic, agent-consuma
 {
   "schema_version": "1.0",
   "tool": "pyward",
-  "tool_version": "0.1.0",
+  "tool_version": "0.2.0",
   "diff_base": "origin/main",
   "diagnostics": [
     {
@@ -513,10 +513,10 @@ When invoked with `--format json`, `pyward` emits a deterministic, agent-consuma
 
 ---
 
-## 5. Explicit Non-Goals (Stage 1)
+## 5. Explicit Non-Goals
 
-To keep Stage 1 focused and shippable, `pyward` explicitly avoids:
-1. **Full whole-program type inference:** Leave general type checking to `ty` / `pyright`; Stage 1 uses annotations, lexical aliases, and class inheritance.
+To keep static analysis fast, deterministic, and low-noise, `pyward` explicitly avoids:
+1. **Full whole-program type inference:** Leave general type checking to `ty` / `pyright`; `pyward` uses annotations, lexical aliases, and class inheritance.
 2. **Salsa-style keystroke IDE incrementalism:** Content-hashed per-file caching in SQLite is sufficient for sub-second CLI, pre-commit, and CI runs.
 3. **Flow-sensitive interprocedural call graphs (JARVIS-style):** Overkill for application-level custom rules and fragile on dynamic Python idioms.
 4. **Single-file formatting or style rules:** Leave PEP 8, formatting, and single-file lints (`F401`, `F841`, etc.) to Ruff.

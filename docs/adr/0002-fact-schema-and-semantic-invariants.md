@@ -9,18 +9,18 @@ Correct cross-file Python static analysis (imports, `__init__.py` re-exports, al
 
 ## Decision
 
-Separate indexing into two strict passes backed by SQLite Schema v2 (`SCHEMA_VERSION = 2` in [src/pyward/schema.py](../../src/pyward/schema.py)):
+Separate indexing into two strict passes backed by SQLite Schema v2 (`SCHEMA_VERSION = 2` in [schema.rs](../../crates/pyward-core/src/schema.rs)):
 
-1. **Pass 1 (`discovery.py`, `extractor.py`) — Per-file AST extraction cached by SHA-256:**
+1. **Pass 1 (`discovery.rs`, `extractor.rs`) — Per-file AST extraction cached by SHA-256:**
    - Produces self-contained `RawModuleFacts` JSON cached per file in `file_cache(file_path, content_hash, module_id, is_package, raw_json)`.
-   - Must **never** import Pass 2, `store`, `engine`, or `rule_tester` (enforced by `.pyward/rules/architecture.yaml`).
-2. **Pass 2 (`resolver.py`) — Whole-workspace cross-file linking + atomic SQLite write (`store.py`):**
+   - Kept decoupled from Pass 2 linking, SQLite queries, and CLI printing (enforced by crate separation and `pyward-core` stdout/stderr deny lints; Stage 1 `.pyward/rules/architecture.yaml` was retired at R5).
+2. **Pass 2 (`resolver.rs`) — Whole-workspace cross-file linking + atomic SQLite write (`store.rs`):**
    - Links all active `RawModuleFacts` in memory, resolving transitive `__init__.py` re-exports (with cycle guards), local/module import bindings, inheritance hierarchies, decorators, parameter annotations/defaults, `refs`, and `call_sites`.
-   - Writes the **10 core fact tables** (`modules`, `symbols`, `imports`, `reexports`, `inherits`, `decorators`, `parameters`, `refs`, `call_sites`, `dynamic_escapes`) in a single transaction, then `entrypoints.py` populates derived `entrypoints`.
+   - Writes the **10 core fact tables** (`modules`, `symbols`, `imports`, `reexports`, `inherits`, `decorators`, `parameters`, `refs`, `call_sites`, `dynamic_escapes`) in a single transaction, then `entrypoints.rs` populates derived `entrypoints`.
 
 ## Non-Negotiable Invariants
 
-Any change in Stage 1 **and** the Stage 2 Rust rewrite must preserve these invariants:
+All changes in the Rust analyzer must preserve these invariants:
 
 1. **`refs` table naming:** Table #8 is named `refs` (not `references`) because `REFERENCES` is a SQLite reserved keyword.
 2. **Python 3.14 & 3.15 syntax semantics:**
@@ -33,11 +33,11 @@ Any change in Stage 1 **and** the Stage 2 Rust rewrite must preserve these invar
 4. **`from package import submodule` normalization:**
    - If `from pkg import submod` resolves `submod` to an internal module `pkg.submod`, `imports.to_module_id` **must** normalize to `"pkg.submod"` (`imported_name = NULL`, `target_symbol_id = "pkg.submod"`), while direct symbol definitions in `pkg/__init__.py` still take precedence over same-named submodules, `reexports` rows are still emitted for `from . import submod` in packages/`__all__`, and raw import bindings remain intact for `refs`/`call_sites` resolution (`submod.fn()`).
 5. **SRC-layout discovery without double-indexing:**
-   - `discovery.py` computes module IDs relative to detected `src/` or project root without indexing the same file twice under both `src.pkg.mod` and `pkg.mod`.
+   - `discovery.rs` computes module IDs relative to detected `src/` or project root without indexing the same file twice under both `src.pkg.mod` and `pkg.mod`.
 6. **Parent-before-child symbol insertion:**
    - Because `symbols.parent_symbol_id` has a self-referential FK (`ON DELETE CASCADE` under `PRAGMA foreign_keys = ON`), parent symbols are always inserted before child symbols.
 
 ## Consequences
 
 - **Positive:** Cross-file renames, `__init__.py` edits, and deleted files never leave stale semantic links because Pass 2 atomically relinks active raw facts while unchanged files skip AST parsing.
-- **Trade-off:** Full cross-file relinking rewrites the 10 fact tables on cache misses; this is fast enough for Stage 1 repositories and straightforward to parallelize/replace with an incremental in-memory linker in Stage 2.
+- **Trade-off:** Full cross-file relinking rewrites the 10 fact tables on cache misses while Pass 1 extraction runs in parallel via `rayon` and unchanged files skip AST parsing.

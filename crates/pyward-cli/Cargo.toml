@@ -1,0 +1,24 @@
+[package]
+name = "pyward-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "pyward"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+pyward-core = { path = "../pyward-core" }
+serde_json.workspace = true
+
+[dev-dependencies]
+regex.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

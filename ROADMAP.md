@@ -4,7 +4,7 @@
 
 ---
 
-## Stage 1 — Python Prototype (Validate Fact Schema & Rule Ergonomics) *(Complete — v0.1.0)*
+## Stage 1 — Python Prototype (Validate Fact Schema & Rule Ergonomics) *(Complete — v0.1.0 / v0.1.1; retired at v0.2.0)*
 
 **Stack:** Python 3.11+, `uv`, stdlib `ast`, SQLite (with recursive CTEs), `pyyaml`.  
 **Goal:** Prove the 10-table fact schema (Schema v2) and two-tier rule model on real repositories before committing to Rust data structures.
@@ -50,15 +50,15 @@
 
 ---
 
-## Stage 2 — Rust Core & Zero-Friction Python Distribution
+## Stage 2 — Rust Core & Zero-Friction Python Distribution *(Complete — v0.2.0)*
 
-**Goal:** Achieve Ruff-like speed across large monorepos while keeping exact rule and Schema v2 compatibility with Stage 1. *(See [docs/plans/stage2-rust-core.md](./docs/plans/stage2-rust-core.md) and [docs/adr/0003-stage2-full-rust-rewrite-strategy.md](./docs/adr/0003-stage2-full-rust-rewrite-strategy.md).)*
+**Goal:** Achieve sub-second Rust speed across repositories while keeping exact rule and Schema v2 compatibility with Stage 1. *(See [docs/plans/stage2-rust-core.md](./docs/plans/stage2-rust-core.md) and [docs/adr/0003-stage2-full-rust-rewrite-strategy.md](./docs/adr/0003-stage2-full-rust-rewrite-strategy.md).)*
 
-- **Rust Fact Extractor & Linker:** Port Pass 1 & Pass 2 to Rust using an exact-pinned `ruff_python_parser` crate, `rayon` parallel parsing, and SHA-256 `file_cache` incremental caching.
-- **Native Tier 1 Evaluator + Bundled SQLite Tier 2:** Evaluate the 6 Tier 1 rule kinds natively in Rust (with BFS shortest-path witness reconstruction) and retain bundled SQLite (`rusqlite`, `PRAGMA query_only = ON`) so Schema v2 persistence, `pyward facts --sql`, and Tier 2 `query:` YAML rules remain 100% compatible.
-- **Golden Conformance Suite:** Keep the entire Stage 1 YAML rule spec, CLI contract, and `test-rules` fixture suite as a strict black-box conformance suite for the Rust binary.
-- **Zero-Friction Distribution:** Package with `maturin` (`bindings = "bin"`) so Python users can run `uvx pyward`, `pip install pyward`, or `.pre-commit-hooks.yaml` with no Rust toolchain required.
-- **Optional Lazy Type Bridge (Tier-2 Type Info):** If a rule explicitly queries inferred types of unannotated expressions, query `ty` or `pyright` lazily via CLI/LSP only for the affected spans — without coupling to unstable `ty_python_semantic` Rust internals.
+- **R0 Quality Gate & Style *(Complete)*:** Cargo workspace (`crates/pyward-core`, `crates/pyward-cli`), `prek` pre-commit quality gate (`.pre-commit-config.yaml` + CI), Google Rust Style enforcement (`rustfmt.toml`, `clippy.toml`, `[workspace.lints]`, `AGENTS.md`), and `proptest` + differential parity harness.
+- **R1 Rust Fact Extractor, Store & `pyward facts` *(Complete)*:** Pass 1 AST extraction via exact-pinned `ruff_python_parser` (`0.17.6`), `rayon` parallel parsing, SHA-256 `file_cache` incremental caching, Schema v2 `rusqlite` store (`PRAGMA query_only = ON`), and `pyward facts` CLI subcommand.
+- **R2–R4 Linker, Entry-Point Packs, Evaluator, `--diff` & Rule Tester *(Complete)*:** Native Pass 2 resolver, 5 framework entry-point packs (`fastapi`, `pytest`, `pydantic`, `cli-main`, `pyproject-scripts`), native Tier 1 evaluation + BFS witness reconstruction, Tier 2 `rusqlite` SQL engine, `pyward check`/`test-rules`/`presets`, `git archive` `--diff`, and `text`/`json`/`sarif` formatters (`3.5x–5.7x` faster vs. Stage 1 on cold/rule benchmarks).
+- **R5 Conformance Suites, `maturin` Wheels & Stage 1 Retirement *(Complete — v0.2.0)*:** Self-contained `conformance.rs` and `e2e_cli.rs` test suites, `maturin` (`bindings = "bin"`) binary wheel & sdist packaging (`uvx`/`pip`/`.pre-commit-hooks.yaml`), and full retirement of `src/pyward/` + Stage 1 Python artifacts so `crates/` is the sole source of truth.
+- **Optional Lazy Type Bridge (Future Tier-2 Type Info):** If a rule explicitly queries inferred types of unannotated expressions, query `ty` or `pyright` lazily via CLI/LSP only for the affected spans — without coupling to unstable `ty_python_semantic` Rust internals.
 
 ---
 

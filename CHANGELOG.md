@@ -5,6 +5,22 @@ All notable changes to `pyward` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-09
+
+### Added
+- **Stage 2 Full Rust Core & CLI (`crates/pyward-core`, `crates/pyward-cli`):** Complete Rust rewrite powered by exact-pinned `ruff_python_parser` (`0.17.6`), `rayon` parallel AST extraction, and bundled SQLite 3 (`rusqlite` `0.32`), preserving full Schema v2, 6 Tier 1 YAML rule kinds, Tier 2 SQL `query:`, 5 entry-point packs, `--diff`, `test-rules`, and `text`/`json`/`sarif` parity with Stage 1.
+- **`maturin` Binary Wheel Distribution (`pyproject.toml`):** Packaged via `maturin` (`bindings = "bin"`, `requires-python = ">=3.8"`) with zero Python dependencies; cross-platform wheels built for Linux (`x86_64`), macOS (`aarch64`), and Windows (`x64`) alongside source distributions.
+- **Rust Quality Gates & Self-Contained Suites:** Enforced Google Rust Style (`rustfmt.toml`, `clippy.toml`, `[workspace.lints]` with `unsafe_code = "forbid"` and `-D warnings`), `prek` pre-commit hooks, property tests (`proptest`), core conformance tests (`crates/pyward-core/tests/conformance.rs`), and CLI end-to-end tests (`crates/pyward-cli/tests/e2e_cli.rs`).
+
+### Changed
+- **3.5x–5.7x Benchmark Speedups vs. Stage 1 Python (measured on the Stage 1 repository):**
+  - `pyward facts . --rebuild --db :memory:`: `82.6ms` min vs. `474.4ms` (`5.7x` faster).
+  - `pyward check . --rebuild`: `135.7ms` min vs. `558.9ms` (`4.1x` faster).
+  - `pyward test-rules examples/rules`: `102.8ms` min vs. `363.3ms` (`3.5x` faster).
+
+### Removed
+- **R5 Stage 1 Python Retirement:** Removed the temporary Stage 1 Python prototype (`src/pyward/`), Pytest suite (`tests/`), `uv.lock`, and Stage 1 `.pyward/rules/` so `crates/` is now the sole source of truth.
+
 ## [0.1.1] - 2026-12-09
 
 ### Added

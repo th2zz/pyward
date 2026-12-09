@@ -13,7 +13,7 @@
 | **Canonical symbol usage across aliases, re-exports, & inheritance** (`call`, `attribute`, `load`, `inherits`) | **Full unannotated local type inference** (e.g., `obj = make(); obj.save()` without type hints → use `ty` / `pyright`) |
 | **Call-site argument & context contracts** (`timeout=`, `shell=True`, f-string/concat SQL, async/loop bans) | **Single-file style, formatting, & local unused vars** (use **Ruff**) |
 | **Decorator, parameter-type, return-type, line-budget, & inheritance contracts** (`@router.post`, `@dataclass(kw_only=True)`) | **Purely syntactic AST pattern rewrites** (use **ast-grep**) |
-| **Entry-point reachability & PR-diff dead symbols** (with `dynamic_escapes` confidence scoring) | **Arbitrary imperative Python visitor plugins** (intentionally omitted for determinism, safety, and Stage 2 Rust portability) |
+| **Entry-point reachability & PR-diff dead symbols** (with `dynamic_escapes` confidence scoring) | **Arbitrary imperative Python visitor plugins** (intentionally omitted for determinism, safety, and Rust engine portability) |
 | **Custom multi-table joins over the fact tables** via read-only Tier 2 SQL (`query:`) | |
 
 ---

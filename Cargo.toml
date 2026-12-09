@@ -1,0 +1,51 @@
+[workspace]
+members = ["crates/pyward-core", "crates/pyward-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.98"
+description = "Cross-file semantic and architectural custom rule engine for Python"
+license = "MIT"
+repository = "https://github.com/th2zz/pyward"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unfulfilled_lint_expectations = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+wildcard_imports = "deny"
+unwrap_used = "deny"
+allow_attributes_without_reason = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"
+
+[workspace.dependencies]
+ruff_python_ast = { git = "https://github.com/astral-sh/ruff.git", tag = "0.17.6" }
+ruff_python_codegen = { git = "https://github.com/astral-sh/ruff.git", tag = "0.17.6" }
+ruff_python_parser = { git = "https://github.com/astral-sh/ruff.git", tag = "0.17.6" }
+ruff_source_file = { git = "https://github.com/astral-sh/ruff.git", tag = "0.17.6" }
+ruff_text_size = { git = "https://github.com/astral-sh/ruff.git", tag = "0.17.6" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+rayon = "1"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+tar = "0.4"
+thiserror = "2"
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+proptest = "1"
+tempfile = "3"
