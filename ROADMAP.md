@@ -1,0 +1,69 @@
+# pyward Roadmap
+
+`pyward` is built in three deliberate stages: validate the **fact schema and rule ergonomics** rapidly in Python first, then port the validated engine to **Rust** for sub-second speed at scale, and finally ship the **OSS & agent ecosystem** integrations.
+
+---
+
+## Stage 1 — Python Prototype (Validate Fact Schema & Rule Ergonomics)
+
+**Stack:** Python 3.12+, `uv`, stdlib `ast`, SQLite (with recursive CTEs), `pyyaml`.  
+**Goal:** Prove the 9-table fact schema and two-tier rule model on real repositories before committing to Rust data structures.
+
+### M1 — Fact Extractor & SQLite Store
+- Discover Python source files respecting `.gitignore` and project excludes.
+- Parse modules using stdlib `ast`, preserving support for Python 3.14 deferred annotations (PEP 749) and 3.15 lazy imports (PEP 810) at the syntax/metadata level.
+- Resolve relative and absolute imports, `__init__.py` re-exports (`reexports`), lexical aliases, class inheritance (`inherits`), decorators (`decorators`), parameter annotations & default calls (`parameters`), resolved symbol references (`references`), and dynamic escape hatches (`dynamic_escapes`).
+- Implement content-hash per-file caching in `.pyward/cache.sqlite` so unchanged files are not re-parsed on warm runs.
+- Expose `pyward facts <path>` to inspect extracted tables and resolution stats.
+
+### M2 — Two-Tier Rule Engine & Witness Paths
+- **Tier 1 (High-level YAML presets):** Implement declarative presets covering ~80% of common rules and compiling down to SQLite queries / recursive CTEs:
+  - `forbid_import_path` (with `ignore_type_checking` and `ignore_lazy` options)
+  - `forbid_call` (alias- and re-export-aware)
+  - `dead_symbols` (entry-point reachability)
+- **Tier 2 (Raw SQL escape hatch):** Allow power users and coding agents to author arbitrary read-only SQL/CTE queries directly against the 9 fact tables + `entrypoints`.
+- **Shortest-path witness reconstruction:** Automatically reconstruct ordered hop-by-hop witness paths (`controller.py:4 -> helper.py:2 -> router.py:1`) with exact `file:line:col` spans for transitive violations.
+- **Agent-ready output:** Support `text`, `json`, and `sarif` output formats via `pyward check`.
+
+### M3 — First-Class Rule Test Runner (`pyward test-rules`)
+- Allow every rule YAML file to embed inline multi-file `tests.pass` and `tests.fail` virtual project fixtures.
+- Implement `pyward test-rules` to spin up isolated in-memory/temp workspaces per fixture, run the extractor + rule evaluator, and assert exact diagnostic matches (rule ID, target symbol/file, and expected witness path hops).
+- Enable a fast TDD loop where coding agents draft a rule + fixtures and iterate until `pyward test-rules` passes.
+
+### M4 — Framework Entry-Point Packs & Diff Mode (`--diff`)
+- Ship declarative entry-point packs populating `entrypoints(symbol_id, reason, pack)`:
+  - `fastapi` (`@router.get`/`post`/`put`/`delete`/`patch`, `Depends(...)`, lifespan handlers)
+  - `pytest` (`test_*` functions, `Test*` classes, `@pytest.fixture`)
+  - `pydantic` (`BaseModel` subclasses, `@field_validator`, `@model_validator`)
+  - `cli-main` (`if __name__ == "__main__":`, Click/Typer `@*.command()`)
+  - `pyproject-scripts` (`[project.scripts]` / `[project.entry-points]` in `pyproject.toml`)
+- Confidence scoring using `dynamic_escapes` (`getattr`, `importlib.import_module`, `globals()`, dynamic `__all__`, `*` imports) so rules never silently hide uncertainty or flood teams with false positives.
+- Implement `pyward check --diff <base_ref>` to diff violations between `<base_ref>` and the working tree, catching **newly introduced dead symbols and new architectural boundary regressions** without noisy legacy backlogs.
+
+### Stage 1 Exit Criteria
+- Run `pyward` on a real company / medium-to-large Python repository.
+- Validate **10+ real custom rules** (at least **5 drafted by a coding agent from plain-English prompts**).
+- Confirm low false-positive rates on framework code and sub-second warm incremental runs.
+
+---
+
+## Stage 2 — Rust Core & Zero-Friction Python Distribution
+
+**Goal:** Achieve Ruff-like speed across large monorepos while keeping exact rule compatibility with Stage 1.
+
+- **Rust Fact Extractor:** Port the validated fact extractor to Rust using an exact-pinned `ruff_python_parser` crate, `rayon` parallel parsing, and content-hashed incremental caching.
+- **Relational / Datalog Evaluator:** Replace or accelerate query evaluation with an embedded Rust relational/Datalog evaluator (e.g., `ascent` or a custom semi-naive evaluator with shortest-path witness reconstruction).
+- **Golden Conformance Suite:** Keep the entire Stage 1 YAML rule spec and `test-rules` fixture suite as a strict golden conformance suite for the Rust engine.
+- **Zero-Friction Distribution:** Package with `maturin` so Python users can run `uvx pyward` or `pip install pyward` with no Rust toolchain required.
+- **Optional Lazy Type Bridge (Tier-2 Type Info):** If a rule explicitly queries inferred types of unannotated expressions, query `ty` or `pyright` lazily via CLI/LSP only for the affected spans — without coupling to unstable `ty_python_semantic` Rust internals.
+
+---
+
+## Stage 3 — OSS Launch & Agent Ecosystem
+
+**Goal:** Make `pyward` effortless to adopt in any Python repo and coding-agent workflow.
+
+- Official `pre-commit` hook repository (`.pre-commit-hooks.yaml`).
+- Official GitHub Action with PR diff gating (`--diff`) and SARIF upload for GitHub Code Scanning.
+- Curated starter rule packs (layered architecture, clean FastAPI/Django boundaries, forbidden legacy migrations, PR dead-code gate).
+- Coding-agent skill and prompt templates for turning plain-English team conventions into reviewed `pyward` rules and `test-rules` fixtures.
