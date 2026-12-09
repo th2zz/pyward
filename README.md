@@ -1,8 +1,48 @@
 # pyward
 
+[![CI](https://github.com/th2zz/pyward/actions/workflows/ci.yml/badge.svg)](https://github.com/th2zz/pyward/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+
 **Cross-file semantic, architectural, and call-contract guardrails for Python — built for humans and software-factory coding agents.**
 
 `pyward` fills the remaining gap in modern Python static analysis: letting teams (and their coding agents) define, test, and deterministically enforce **cross-file architecture boundaries, library encapsulation, call-site contracts, and PR-diff dead code** in pre-commit and CI.
+
+---
+
+## Installation & Quickstart
+
+Requires **Python 3.12+**.
+
+### Try immediately with `uvx` (zero install)
+```bash
+uvx --from git+https://github.com/th2zz/pyward@v0.1.0 pyward presets
+uvx --from git+https://github.com/th2zz/pyward@v0.1.0 pyward facts /path/to/your/repo
+```
+
+### Install as a CLI tool
+```bash
+uv tool install git+https://github.com/th2zz/pyward@v0.1.0
+# or with pip:
+pip install git+https://github.com/th2zz/pyward@v0.1.0
+```
+
+### Add to `.pre-commit-config.yaml`
+```yaml
+repos:
+  - repo: https://github.com/th2zz/pyward
+    rev: v0.1.0
+    hooks:
+      - id: pyward-check
+      - id: pyward-test-rules
+```
+
+### Add a GitHub Actions PR Gate (`--diff`)
+```yaml
+- name: Run pyward PR guardrails
+  run: |
+    uvx --from git+https://github.com/th2zz/pyward@v0.1.0 \
+      pyward check . --diff "origin/${{ github.base_ref }}" --format sarif
+```
 
 ---
 
@@ -41,7 +81,7 @@
 
 ---
 
-## Project Status
+## Project Status (`v0.1.0`)
 
 **Stage 1 (Python Prototype) Complete (M1–M5):** All 6 Tier 1 YAML rule kinds, Tier 2 SQL escape hatch, incremental SQLite fact store (Schema v2), 5 framework entry-point packs (`fastapi`, `pytest`, `pydantic`, `cli-main`, `pyproject-scripts`), `--diff` PR gating, and anti-cheating suppression control are implemented and ready for real-repo validation before Stage 2 (Rust core).
 

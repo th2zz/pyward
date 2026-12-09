@@ -1,0 +1,15 @@
+- id: pyward-check
+  name: pyward architectural & semantic check
+  description: Run pyward cross-file semantic and architectural rules.
+  entry: pyward check .
+  language: python
+  types: [python]
+  pass_filenames: false
+
+- id: pyward-test-rules
+  name: pyward rule fixture tests
+  description: Run inline and companion pass/fail fixture tests for pyward rules.
+  entry: pyward test-rules
+  language: python
+  files: \.pyward/rules/.*\.ya?ml$
+  pass_filenames: false

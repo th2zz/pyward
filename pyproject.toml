@@ -7,10 +7,41 @@ name = "pyward"
 version = "0.1.0"
 description = "Cross-file semantic and architectural custom rule engine for Python"
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.12"
+authors = [
+    { name = "th2zz" },
+]
+keywords = [
+    "linter",
+    "static-analysis",
+    "architecture",
+    "dead-code",
+    "python",
+    "ai-agents",
+    "guardrails",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+]
 dependencies = [
     "pyyaml>=6.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/th2zz/pyward"
+Repository = "https://github.com/th2zz/pyward"
+Issues = "https://github.com/th2zz/pyward/issues"
+Changelog = "https://github.com/th2zz/pyward/blob/main/CHANGELOG.md"
 
 [project.scripts]
 pyward = "pyward.cli:main"
