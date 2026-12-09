@@ -8,6 +8,13 @@ All design documents, milestone plans, Architecture Decision Records (ADRs), and
 - `docs/plans/` — Milestone implementation plans (e.g., `docs/plans/m1-fact-extractor.md`)
 - `docs/adr/` — Architecture Decision Records
 
+## Documentation Sync Policy (Required Pre-Push Step)
+
+As a **fixed final step before committing or pushing any shipped update** (feature, milestone, release, or CLI/schema change), reconcile all documentation drift across the repository so docs never lag behind code:
+
+- Check and update `README.md`, `ROADMAP.md`, `CHANGELOG.md`, `AGENTS.md`, `docs/design-*.md`, `docs/rule-capabilities.md`, `docs/plans/*.md` (including `**Status:**` headers), and CLI help/preset copy (`src/pyward/cli.py`).
+- Verify schema version and table counts, supported Tier 1 rule kinds and options, milestone completion markers, shipped integrations (e.g., pre-commit/CI/releases), and verification commands match the current codebase.
+
 ## Repository Layout
 
 - `src/pyward/` — Python package source code
