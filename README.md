@@ -15,22 +15,22 @@ Requires **Python 3.11+**.
 
 ### Try immediately with `uvx` (zero install)
 ```bash
-uvx --from git+https://github.com/th2zz/pyward@v0.1.0 pyward presets
-uvx --from git+https://github.com/th2zz/pyward@v0.1.0 pyward facts /path/to/your/repo
+uvx --from git+https://github.com/th2zz/pyward@v0.1.1 pyward presets
+uvx --from git+https://github.com/th2zz/pyward@v0.1.1 pyward facts /path/to/your/repo
 ```
 
 ### Install as a CLI tool
 ```bash
-uv tool install git+https://github.com/th2zz/pyward@v0.1.0
+uv tool install git+https://github.com/th2zz/pyward@v0.1.1
 # or with pip:
-pip install git+https://github.com/th2zz/pyward@v0.1.0
+pip install git+https://github.com/th2zz/pyward@v0.1.1
 ```
 
 ### Add to `.pre-commit-config.yaml`
 ```yaml
 repos:
   - repo: https://github.com/th2zz/pyward
-    rev: v0.1.0
+    rev: v0.1.1
     hooks:
       - id: pyward-check
       - id: pyward-test-rules
@@ -40,7 +40,7 @@ repos:
 ```yaml
 - name: Run pyward PR guardrails
   run: |
-    uvx --from git+https://github.com/th2zz/pyward@v0.1.0 \
+    uvx --from git+https://github.com/th2zz/pyward@v0.1.1 \
       pyward check . --diff "origin/${{ github.base_ref }}" --format sarif
 ```
 
@@ -81,7 +81,7 @@ repos:
 
 ---
 
-## Project Status (`v0.1.0`)
+## Project Status (`v0.1.1`)
 
 **Stage 1 (Python Prototype) Complete (M1–M5):** All 6 Tier 1 YAML rule kinds, Tier 2 SQL escape hatch, incremental SQLite fact store (Schema v2), 5 framework entry-point packs (`fastapi`, `pytest`, `pydantic`, `cli-main`, `pyproject-scripts`), `--diff` PR gating, and anti-cheating suppression control are implemented and ready for real-repo validation before Stage 2 (Rust core).
 
