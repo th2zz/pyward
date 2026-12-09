@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import fnmatch
+import json
+import re
 from collections import deque
 from collections.abc import Sequence
 from pathlib import Path
@@ -13,6 +15,7 @@ from pyward.entrypoints import BUILTIN_PACKS, populate_entrypoints
 from pyward.globmatch import match_any, match_module, match_symbol
 from pyward.rules import RuleSpec
 from pyward.store import FactStore
+from pyward.suppressions import apply_suppressions
 
 _CONFIDENCE_RANK = {"low": 1, "medium": 2, "high": 3}
 
@@ -487,6 +490,173 @@ def _eval_forbid_usage(
     return diagnostics
 
 
+def _eval_call_contract(
+    store: FactStore,
+    snippets: _SnippetReader,
+    rule: RuleSpec,
+) -> list[Diagnostic]:
+    cfg = rule.config
+    target_patterns: list[str] = cfg["target_symbols"]
+    allow_modules: list[str] = cfg["allow_in_modules"]
+    forbid_modules: list[str] = cfg["forbid_in_modules"]
+    require_kwargs: list[str] = cfg["require_kwargs"]
+    forbid_kwargs: list[str] = cfg["forbid_kwargs"]
+    require_kwarg_values: dict[str, Any] = cfg["require_kwarg_values"]
+    forbid_kwarg_values: dict[str, Any] = cfg["forbid_kwarg_values"]
+    min_args: int | None = cfg["min_args"]
+    max_args: int | None = cfg["max_args"]
+    forbid_arg_kinds: set[str] = set(cfg["forbid_arg_kinds"])
+    forbid_arg_regex: dict[str, str] = cfg["forbid_arg_regex"]
+    forbid_in_async: bool = cfg["forbid_in_async"]
+    forbid_in_loop: bool = cfg["forbid_in_loop"]
+
+    _, rows = store.query(
+        """
+        SELECT c.from_module_id, c.from_symbol_id, c.to_symbol_id, c.raw_expr,
+               c.arg_count, c.pos_args_json, c.kwargs_json, c.in_loop, c.in_async,
+               m.file_path, c.line, c.col
+        FROM call_sites c
+        JOIN modules m ON m.id = c.from_module_id
+        ORDER BY m.file_path, c.line, c.col;
+        """
+    )
+
+    diagnostics: list[Diagnostic] = []
+    for (
+        from_mod,
+        from_sym,
+        to_sym,
+        raw_expr,
+        arg_count,
+        pos_args_json,
+        kwargs_json,
+        in_loop,
+        in_async,
+        file_path,
+        line,
+        col,
+    ) in rows:
+        mod_id = str(from_mod)
+        if allow_modules and match_any(mod_id, allow_modules, match_module):
+            continue
+        if forbid_modules and not match_any(mod_id, forbid_modules, match_module):
+            continue
+
+        cand = str(to_sym) if to_sym is not None else str(raw_expr)
+        matched = match_any(cand, target_patterns, match_symbol) or any(
+            fnmatch.fnmatchcase(str(raw_expr), pat) for pat in target_patterns
+        )
+        if not matched:
+            continue
+
+        try:
+            pos_args: list[dict[str, Any]] = json.loads(str(pos_args_json))
+        except json.JSONDecodeError:
+            pos_args = []
+        try:
+            kwargs: dict[str, dict[str, Any]] = json.loads(str(kwargs_json))
+        except json.JSONDecodeError:
+            kwargs = {}
+
+        reasons: list[str] = []
+        if forbid_in_async and bool(in_async):
+            reasons.append("forbidden inside async function")
+        if forbid_in_loop and bool(in_loop):
+            reasons.append("forbidden inside loop")
+        if min_args is not None and int(arg_count) < min_args:
+            reasons.append(f"expected >= {min_args} arg(s), got {int(arg_count)}")
+        if max_args is not None and int(arg_count) > max_args:
+            reasons.append(f"expected <= {max_args} arg(s), got {int(arg_count)}")
+
+        for kw in require_kwargs:
+            if kw not in kwargs:
+                reasons.append(f"missing required kwarg '{kw}='")
+        for kw in forbid_kwargs:
+            if kw in kwargs:
+                reasons.append(f"forbidden kwarg '{kw}='")
+        for kw, expected_val in require_kwarg_values.items():
+            entry = kwargs.get(kw)
+            if (
+                entry is None
+                or entry.get("kind") != "literal"
+                or entry.get("value") != expected_val
+            ):
+                reasons.append(f"expected {kw}={expected_val!r}")
+        for kw, bad_val in forbid_kwarg_values.items():
+            entry = kwargs.get(kw)
+            if (
+                entry is not None
+                and entry.get("kind") == "literal"
+                and entry.get("value") == bad_val
+            ):
+                reasons.append(f"forbidden {kw}={bad_val!r}")
+
+        if forbid_arg_kinds:
+            all_arg_entries = [*pos_args, *kwargs.values()]
+            for entry in all_arg_entries:
+                k = entry.get("kind")
+                if k in forbid_arg_kinds:
+                    reasons.append(f"forbidden argument kind '{k}'")
+                    break
+
+        for key, regex_pat in forbid_arg_regex.items():
+            target_entry: dict[str, Any] | None = None
+            if key.isdigit():
+                idx = int(key)
+                if 0 <= idx < len(pos_args):
+                    target_entry = pos_args[idx]
+            else:
+                target_entry = kwargs.get(key)
+            if target_entry is not None:
+                text = (
+                    str(target_entry.get("value"))
+                    if (
+                        target_entry.get("kind") == "literal"
+                        and target_entry.get("value") is not None
+                    )
+                    else str(target_entry.get("expr", ""))
+                )
+                if re.search(regex_pat, text):
+                    reasons.append(f"argument '{key}' matched /{regex_pat}/")
+
+        if not reasons:
+            continue
+
+        f_path = str(file_path)
+        line_no = int(line)
+        col_no = int(col)
+        target_mod = cand.split(":", 1)[0]
+        diagnostics.append(
+            Diagnostic(
+                rule_id=rule.id,
+                severity=rule.severity,
+                confidence="high",
+                message=f"{rule.message} ({'; '.join(reasons)})",
+                primary_location=Location(
+                    file=f_path,
+                    line=line_no,
+                    col=col_no,
+                    symbol=str(from_sym),
+                ),
+                witness_path=[
+                    WitnessHop(
+                        hop=1,
+                        kind="call",
+                        from_module=mod_id,
+                        to_module=target_mod,
+                        file=f_path,
+                        line=line_no,
+                        col=col_no,
+                        snippet=snippets.line(f_path, line_no),
+                    )
+                ],
+                suggested_fix=rule.suggest,
+            )
+        )
+
+    return diagnostics
+
+
 def _eval_require_contract(
     store: FactStore,
     snippets: _SnippetReader,
@@ -494,22 +664,23 @@ def _eval_require_contract(
 ) -> list[Diagnostic]:
     cfg = rule.config
     where = cfg["where"]
-    require_any: dict[str, list[str]] = cfg["require_any"]
-    require_all: dict[str, list[str]] = cfg["require_all"]
-    forbid: dict[str, list[str]] = cfg["forbid"]
+    require_any: dict[str, Any] = cfg["require_any"]
+    require_all: dict[str, Any] = cfg["require_all"]
+    forbid: dict[str, Any] = cfg["forbid"]
     ignore_tc: bool = cfg["ignore_type_checking"]
 
     _, sym_rows = store.query(
         """
-        SELECT s.id, s.module_id, s.parent_symbol_id, s.name, s.kind, m.file_path, s.line, s.col
+        SELECT s.id, s.module_id, s.parent_symbol_id, s.name, s.kind,
+               m.file_path, s.line, s.col, s.end_line, s.return_annotation_expr
         FROM symbols s
         JOIN modules m ON m.id = s.module_id
         ORDER BY m.file_path, s.line, s.col;
         """
     )
-    symbols_by_id: dict[str, tuple[str, str | None, str, str, str, int, int]] = {}
+    symbols_by_id: dict[str, tuple[str, str | None, str, str, str, int, int, int, str | None]] = {}
     class_children: dict[str, list[str]] = {}
-    for sym_id, mod_id, parent_id, name, kind, file_path, line, col in sym_rows:
+    for sym_id, mod_id, parent_id, name, kind, file_path, line, col, end_line, ret_ann in sym_rows:
         sid = str(sym_id)
         pid = str(parent_id) if parent_id is not None else None
         symbols_by_id[sid] = (
@@ -520,24 +691,32 @@ def _eval_require_contract(
             str(file_path),
             int(line),
             int(col),
+            int(end_line),
+            str(ret_ann) if ret_ann is not None else None,
         )
         if pid is not None:
             class_children.setdefault(pid, []).append(sid)
 
     _, dec_rows = store.query(
         """
-        SELECT target_symbol_id, decorator_expr, resolved_symbol_id, root_name, attr_name
+        SELECT target_symbol_id, decorator_expr, resolved_symbol_id,
+               root_name, attr_name, arg_summary_json
         FROM decorators;
         """
     )
-    decs_by_sym: dict[str, list[tuple[str, str | None, str, str | None]]] = {}
-    for target_id, expr, res_id, root_name, attr_name in dec_rows:
+    decs_by_sym: dict[str, list[tuple[str, str | None, str, str | None, dict[str, Any]]]] = {}
+    for target_id, expr, res_id, root_name, attr_name, arg_json in dec_rows:
+        try:
+            arg_summary = json.loads(str(arg_json))
+        except json.JSONDecodeError:
+            arg_summary = {}
         decs_by_sym.setdefault(str(target_id), []).append(
             (
                 str(expr),
                 str(res_id) if res_id is not None else None,
                 str(root_name),
                 str(attr_name) if attr_name is not None else None,
+                arg_summary if isinstance(arg_summary, dict) else {},
             )
         )
 
@@ -565,15 +744,18 @@ def _eval_require_contract(
 
     _, param_rows = store.query(
         """
-        SELECT symbol_id, annotation_expr, annotation_symbol_id,
+        SELECT symbol_id, name, annotation_expr, annotation_symbol_id,
                default_expr, default_call_symbol_id
         FROM parameters;
         """
     )
-    params_by_sym: dict[str, list[tuple[str | None, str | None, str | None, str | None]]] = {}
-    for sym_id, ann_expr, ann_sym, def_expr, def_call in param_rows:
+    params_by_sym: dict[
+        str, list[tuple[str, str | None, str | None, str | None, str | None]]
+    ] = {}
+    for sym_id, p_name, ann_expr, ann_sym, def_expr, def_call in param_rows:
         params_by_sym.setdefault(str(sym_id), []).append(
             (
+                str(p_name),
                 str(ann_expr) if ann_expr is not None else None,
                 str(ann_sym) if ann_sym is not None else None,
                 str(def_expr) if def_expr is not None else None,
@@ -617,7 +799,7 @@ def _eval_require_contract(
         )
 
     def _matches_where(sym_id: str) -> bool:
-        mod_id, _, name, kind, _, _, _ = symbols_by_id[sym_id]
+        mod_id, _, name, kind, _, _, _, _, _ = symbols_by_id[sym_id]
         if "in_modules" in where and not match_any(mod_id, where["in_modules"], match_module):
             return False
         if "exclude_modules" in where and match_any(
@@ -634,7 +816,7 @@ def _eval_require_contract(
             decs = decs_by_sym.get(sym_id, [])
             if not any(
                 _decorator_matches(expr, root, attr, res_id, where["decorated_with"])
-                for expr, res_id, root, attr in decs
+                for expr, res_id, root, attr, _ in decs
             ):
                 return False
         if "inherits_from" in where:
@@ -651,14 +833,22 @@ def _eval_require_contract(
         return True
 
     def _check_clause(
-        sym_id: str, mod_id: str, kind: str, clause: str, patterns: list[str]
+        sym_id: str,
+        mod_id: str,
+        kind: str,
+        line_no: int,
+        end_line: int,
+        ret_ann: str | None,
+        clause: str,
+        val: Any,
     ) -> tuple[bool, list[WitnessHop]]:
         if clause == "calls":
+            patterns: list[str] = val
             search_syms = [sym_id]
             if kind == "class":
                 search_syms.extend(class_children.get(sym_id, []))
             for s_id in search_syms:
-                for to_sym, raw_expr, f_path, line_no, col_no in calls_by_sym.get(s_id, []):
+                for to_sym, raw_expr, f_path, c_line, c_col in calls_by_sym.get(s_id, []):
                     cand = to_sym if to_sym is not None else raw_expr
                     if match_any(cand, patterns, match_symbol) or any(
                         fnmatch.fnmatchcase(raw_expr, pat) for pat in patterns
@@ -669,21 +859,21 @@ def _eval_require_contract(
                             from_module=mod_id,
                             to_module=cand.split(":", 1)[0],
                             file=f_path,
-                            line=line_no,
-                            col=col_no,
-                            snippet=snippets.line(f_path, line_no),
+                            line=c_line,
+                            col=c_col,
+                            snippet=snippets.line(f_path, c_line),
                         )
                         return True, [hop]
             return False, []
 
         if clause == "imports":
-            # BFS over internal imports to catch both direct and transitive imports
+            patterns = val
             visited: set[str] = {mod_id}
             queue: deque[tuple[str, list[tuple[str, str, str, int, int]]]] = deque([(mod_id, [])])
             while queue:
                 cur_mod, path = queue.popleft()
-                for to_mod, is_int, f_path, line_no, col_no in imports_by_mod.get(cur_mod, []):
-                    new_path = [*path, (cur_mod, to_mod, f_path, line_no, col_no)]
+                for to_mod, is_int, f_path, i_line, i_col in imports_by_mod.get(cur_mod, []):
+                    new_path = [*path, (cur_mod, to_mod, f_path, i_line, i_col)]
                     if match_any(to_mod, patterns, match_module):
                         hops = [
                             WitnessHop(
@@ -705,7 +895,8 @@ def _eval_require_contract(
             return False, []
 
         if clause == "has_parameter_annotation":
-            for ann_expr, ann_sym, _, _ in params_by_sym.get(sym_id, []):
+            patterns = val
+            for _p_name, ann_expr, ann_sym, _, _ in params_by_sym.get(sym_id, []):
                 if ann_sym and match_any(ann_sym, patterns, match_symbol):
                     return True, []
                 if ann_expr:
@@ -717,7 +908,8 @@ def _eval_require_contract(
             return False, []
 
         if clause == "has_parameter_default_call":
-            for _, _, def_expr, def_call in params_by_sym.get(sym_id, []):
+            patterns = val
+            for _p_name, _, _, def_expr, def_call in params_by_sym.get(sym_id, []):
                 if def_call and match_any(def_call, patterns, match_symbol):
                     return True, []
                 if def_expr:
@@ -727,15 +919,55 @@ def _eval_require_contract(
             return False, []
 
         if clause == "has_decorator":
-            for expr, res_id, root, attr in decs_by_sym.get(sym_id, []):
+            patterns = val
+            for expr, res_id, root, attr, _ in decs_by_sym.get(sym_id, []):
                 if _decorator_matches(expr, root, attr, res_id, patterns):
                     return True, []
             return False, []
 
+        if clause == "has_decorator_kwarg":
+            patterns = val
+            for _, _, _, _, arg_summary in decs_by_sym.get(sym_id, []):
+                kw_map = arg_summary.get("kwargs", {})
+                if isinstance(kw_map, dict) and any(
+                    any(fnmatch.fnmatchcase(k, pat) for pat in patterns) for k in kw_map
+                ):
+                    return True, []
+            return False, []
+
+        if clause == "decorator_kwarg_values":
+            expected_map: dict[str, Any] = val
+            for _, _, _, _, arg_summary in decs_by_sym.get(sym_id, []):
+                kw_map = arg_summary.get("kwargs", {})
+                if isinstance(kw_map, dict) and all(
+                    k in kw_map and kw_map[k] == expected_v
+                    for k, expected_v in expected_map.items()
+                ):
+                    return True, []
+            return False, []
+
+        if clause == "require_typed_params":
+            filtered = [
+                (p_name, ann_expr)
+                for p_name, ann_expr, _, _, _ in params_by_sym.get(sym_id, [])
+                if not (kind == "method" and p_name in {"self", "cls"})
+            ]
+            all_typed = all(ann_expr is not None for _, ann_expr in filtered)
+            return (all_typed if val else not all_typed), []
+
+        if clause == "require_return_annotation":
+            has_ret = ret_ann is not None
+            return (has_ret if val else not has_ret), []
+
+        if clause == "max_lines":
+            return ((end_line - line_no + 1) <= int(val)), []
+
         return False, []
 
     diagnostics: list[Diagnostic] = []
-    for sym_id, (mod_id, _, _, kind, file_path, line_no, col_no) in symbols_by_id.items():
+    for sym_id, (mod_id, _, _, kind, file_path, line_no, col_no, end_line, ret_ann) in (
+        symbols_by_id.items()
+    ):
         if not _matches_where(sym_id):
             continue
 
@@ -744,8 +976,8 @@ def _eval_require_contract(
 
         if require_any:
             if not any(
-                _check_clause(sym_id, mod_id, kind, clause, pats)[0]
-                for clause, pats in require_any.items()
+                _check_clause(sym_id, mod_id, kind, line_no, end_line, ret_ann, clause, val)[0]
+                for clause, val in require_any.items()
             ):
                 failed_reasons.append(
                     "missing required any-of: "
@@ -753,16 +985,20 @@ def _eval_require_contract(
                 )
 
         if require_all:
-            for clause, pats in require_all.items():
-                ok, _ = _check_clause(sym_id, mod_id, kind, clause, pats)
+            for clause, val in require_all.items():
+                ok, _ = _check_clause(
+                    sym_id, mod_id, kind, line_no, end_line, ret_ann, clause, val
+                )
                 if not ok:
-                    failed_reasons.append(f"missing required {clause}={pats}")
+                    failed_reasons.append(f"missing required {clause}={val}")
 
         if forbid:
-            for clause, pats in forbid.items():
-                matched, hops = _check_clause(sym_id, mod_id, kind, clause, pats)
+            for clause, val in forbid.items():
+                matched, hops = _check_clause(
+                    sym_id, mod_id, kind, line_no, end_line, ret_ann, clause, val
+                )
                 if matched:
-                    failed_reasons.append(f"violated forbidden {clause}={pats}")
+                    failed_reasons.append(f"violated forbidden {clause}={val}")
                     if not witness and hops:
                         witness = hops
 
@@ -1053,18 +1289,22 @@ def evaluate_rule(store: FactStore, root: Path, rule: RuleSpec) -> list[Diagnost
     """Evaluate a single ``RuleSpec`` against an indexed ``FactStore``."""
     snippets = _SnippetReader(root)
     if rule.query is not None:
-        return _eval_sql_query(store, rule)
-    if rule.preset == "forbid_import_path":
-        return _eval_forbid_import_path(store, snippets, rule)
-    if rule.preset == "restrict_import":
-        return _eval_restrict_import(store, snippets, rule)
-    if rule.preset in {"forbid_usage", "forbid_call"}:
-        return _eval_forbid_usage(store, snippets, rule)
-    if rule.preset == "require_contract":
-        return _eval_require_contract(store, snippets, rule)
-    if rule.preset == "dead_symbols":
-        return _eval_dead_symbols(store, root, rule)
-    raise ValueError(f"Unsupported rule preset: {rule.preset}")
+        diags = _eval_sql_query(store, rule)
+    elif rule.preset == "forbid_import_path":
+        diags = _eval_forbid_import_path(store, snippets, rule)
+    elif rule.preset == "restrict_import":
+        diags = _eval_restrict_import(store, snippets, rule)
+    elif rule.preset in {"forbid_usage", "forbid_call"}:
+        diags = _eval_forbid_usage(store, snippets, rule)
+    elif rule.preset == "call_contract":
+        diags = _eval_call_contract(store, snippets, rule)
+    elif rule.preset == "require_contract":
+        diags = _eval_require_contract(store, snippets, rule)
+    elif rule.preset == "dead_symbols":
+        diags = _eval_dead_symbols(store, root, rule)
+    else:
+        raise ValueError(f"Unsupported rule preset: {rule.preset}")
+    return apply_suppressions(root, [rule], diags)
 
 
 def evaluate_rules(

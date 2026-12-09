@@ -27,34 +27,37 @@ Python files ──► Fact Extractor (per-file AST + cross-file resolver, cache
 
 ---
 
-## 2. The 9 Core Fact Tables (SQLite DDL)
+## 2. The Core Fact Tables (SQLite DDL — Schema v2)
 
 ```sql
 PRAGMA foreign_keys = ON;
 
 -- 1. Python modules discovered in the workspace
 CREATE TABLE modules (
-    id              TEXT PRIMARY KEY, -- dotted module name, e.g. 'app.controllers.orders'
-    file_path       TEXT NOT NULL UNIQUE, -- workspace-relative POSIX path
-    is_package      INTEGER NOT NULL CHECK (is_package IN (0, 1)), -- 1 for __init__.py
-    content_hash    TEXT NOT NULL,    -- SHA-256 hex digest for incremental caching
+    id               TEXT PRIMARY KEY, -- dotted module name, e.g. 'app.controllers.orders'
+    file_path        TEXT NOT NULL UNIQUE, -- workspace-relative POSIX path
+    is_package       INTEGER NOT NULL CHECK (is_package IN (0, 1)), -- 1 for __init__.py
+    content_hash     TEXT NOT NULL,    -- SHA-256 hex digest for incremental caching
     has_explicit_all INTEGER NOT NULL DEFAULT 0 CHECK (has_explicit_all IN (0, 1)),
-    has_dynamic_all  INTEGER NOT NULL DEFAULT 0 CHECK (has_dynamic_all IN (0, 1))
+    has_dynamic_all  INTEGER NOT NULL DEFAULT 0 CHECK (has_dynamic_all IN (0, 1)),
+    has_main_guard   INTEGER NOT NULL DEFAULT 0 CHECK (has_main_guard IN (0, 1)) -- if __name__ == '__main__'
 );
 
 -- 2. Named definitions within modules (module itself, classes, functions, methods, module vars)
 CREATE TABLE symbols (
-    id               TEXT PRIMARY KEY, -- canonical qualified ID, e.g. 'app.controllers.orders:OrderController.create'
-    module_id        TEXT NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
-    parent_symbol_id TEXT REFERENCES symbols(id) ON DELETE CASCADE,
-    name             TEXT NOT NULL,    -- unqualified identifier
-    kind             TEXT NOT NULL CHECK (kind IN ('module', 'class', 'function', 'async_function', 'method', 'variable')),
-    visibility       TEXT NOT NULL CHECK (visibility IN ('public', 'internal', 'private')), -- '_', '__' conventions
-    is_exported      INTEGER NOT NULL DEFAULT 0 CHECK (is_exported IN (0, 1)), -- 1 if in __all__ or public module API
-    line             INTEGER NOT NULL,
-    col              INTEGER NOT NULL,
-    end_line         INTEGER NOT NULL,
-    end_col          INTEGER NOT NULL
+    id                     TEXT PRIMARY KEY, -- canonical qualified ID, e.g. 'app.controllers.orders:OrderController.create'
+    module_id              TEXT NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
+    parent_symbol_id       TEXT REFERENCES symbols(id) ON DELETE CASCADE,
+    name                   TEXT NOT NULL,    -- unqualified identifier
+    kind                   TEXT NOT NULL CHECK (kind IN ('module', 'class', 'function', 'async_function', 'method', 'variable')),
+    visibility             TEXT NOT NULL CHECK (visibility IN ('public', 'internal', 'private')), -- '_', '__' conventions
+    is_exported            INTEGER NOT NULL DEFAULT 0 CHECK (is_exported IN (0, 1)), -- 1 if in __all__ or public module API
+    is_async               INTEGER NOT NULL DEFAULT 0 CHECK (is_async IN (0, 1)),
+    return_annotation_expr TEXT,
+    line                   INTEGER NOT NULL,
+    col                    INTEGER NOT NULL,
+    end_line               INTEGER NOT NULL,
+    end_col                INTEGER NOT NULL
 );
 
 -- 3. Import edges and symbol bindings
@@ -138,7 +141,23 @@ CREATE TABLE refs (
     col               INTEGER NOT NULL
 );
 
--- 9. Dynamic language features that limit static certainty
+-- 9. Call-site argument & context metadata (Category C guardrails)
+CREATE TABLE call_sites (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    from_module_id TEXT NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
+    from_symbol_id TEXT NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+    to_symbol_id   TEXT,
+    raw_expr       TEXT NOT NULL,
+    arg_count      INTEGER NOT NULL,
+    pos_args_json  TEXT NOT NULL DEFAULT '[]',
+    kwargs_json    TEXT NOT NULL DEFAULT '{}',
+    in_loop        INTEGER NOT NULL DEFAULT 0 CHECK (in_loop IN (0, 1)),
+    in_async       INTEGER NOT NULL DEFAULT 0 CHECK (in_async IN (0, 1)),
+    line           INTEGER NOT NULL,
+    col            INTEGER NOT NULL
+);
+
+-- 10. Dynamic language features that limit static certainty
 CREATE TABLE dynamic_escapes (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     module_id   TEXT NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
@@ -162,6 +181,8 @@ CREATE INDEX idx_decorators_target ON decorators(target_symbol_id);
 CREATE INDEX idx_parameters_symbol ON parameters(symbol_id);
 CREATE INDEX idx_refs_from ON refs(from_symbol_id);
 CREATE INDEX idx_refs_to ON refs(to_symbol_id);
+CREATE INDEX idx_call_sites_from ON call_sites(from_symbol_id);
+CREATE INDEX idx_call_sites_to ON call_sites(to_symbol_id);
 CREATE INDEX idx_dynamic_module ON dynamic_escapes(module_id);
 ```
 

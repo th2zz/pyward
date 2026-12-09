@@ -44,6 +44,7 @@ def test_presets_cli(capsys: pytest.CaptureFixture[str]) -> None:
     out = capsys.readouterr().out
     assert "forbid_import_path" in out
     assert "forbid_call" in out
+    assert "call_contract" in out
     assert "require_contract" in out
     assert "dead_symbols" in out
     assert "What pyward CANNOT Check" in out
@@ -54,6 +55,7 @@ def test_presets_cli(capsys: pytest.CaptureFixture[str]) -> None:
         "forbid_import_path",
         "restrict_import",
         "forbid_usage",
+        "call_contract",
         "require_contract",
         "dead_symbols",
     }

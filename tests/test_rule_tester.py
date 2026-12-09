@@ -52,6 +52,6 @@ def test_dogfood_and_showcase_rule_fixtures_all_pass() -> None:
 
     report = run_rule_tests([*dogfood_rules, *showcase_rules])
     failures = [r for r in report.results if not r.passed]
-    assert report.total >= 26
+    assert report.total >= 40
     assert failures == []
     assert report.failed == 0

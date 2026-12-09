@@ -1,0 +1,145 @@
+rule_tests:
+  httpx-require-timeout:
+    pass:
+      - name: explicit_timeout_kwarg
+        files:
+          src/client.py: |
+            import httpx
+            def fetch():
+                return httpx.get("https://example.com", timeout=5.0)
+    fail:
+      - name: aliased_httpx_get_missing_timeout
+        files:
+          src/client.py: |
+            from httpx import get as http_get
+            def fetch():
+                return http_get("https://example.com")
+        expect:
+          - file: src/client.py
+            line: 3
+
+  no-subprocess-shell-true:
+    pass:
+      - name: arg_list_without_shell
+        files:
+          src/runner.py: |
+            import subprocess
+            def run_ls():
+                return subprocess.run(["ls", "-la"], check=True)
+    fail:
+      - name: aliased_subprocess_run_with_shell_true
+        files:
+          src/runner.py: |
+            from subprocess import run as exec_cmd
+            def run_ls():
+                return exec_cmd("ls -la", shell=True)
+        expect:
+          - file: src/runner.py
+            line: 3
+
+  no-dynamic-sql-strings:
+    pass:
+      - name: parameterized_execute
+        files:
+          src/repo.py: |
+            def load_user(cursor, uid: int):
+                return cursor.execute("SELECT * FROM users WHERE id = :id", {"id": uid})
+    fail:
+      - name: fstring_in_execute
+        files:
+          src/repo.py: |
+            def load_user(cursor, uid: int):
+                return cursor.execute(f"SELECT * FROM users WHERE id = {uid}")
+        expect:
+          - file: src/repo.py
+            line: 2
+      - name: concat_in_sqlalchemy_text
+        files:
+          src/repo.py: |
+            from sqlalchemy import text
+            def load_user(uid: str):
+                return text("SELECT * FROM users WHERE id = " + uid)
+        expect:
+          - file: src/repo.py
+            line: 3
+
+  no-blocking-io-in-async:
+    pass:
+      - name: sync_sleep_outside_async
+        files:
+          src/worker.py: |
+            import time
+            def wait():
+                time.sleep(1)
+    fail:
+      - name: aliased_sleep_inside_async
+        files:
+          src/worker.py: |
+            from time import sleep as snooze
+            async def wait():
+                snooze(1)
+        expect:
+          - file: src/worker.py
+            line: 3
+
+  no-http-in-loops:
+    pass:
+      - name: single_batch_call_outside_loop
+        files:
+          src/sync.py: |
+            import httpx
+            def fetch_all(ids: list[int]):
+                return httpx.post("https://example.com/batch", json={"ids": ids}, timeout=5)
+    fail:
+      - name: httpx_get_inside_for_loop
+        files:
+          src/sync.py: |
+            import httpx
+            def fetch_each(ids: list[int]):
+                for item_id in ids:
+                    httpx.get(f"https://example.com/{item_id}", timeout=5)
+        expect:
+          - file: src/sync.py
+            line: 4
+
+  dataclass-require-kw-only:
+    pass:
+      - name: dataclass_with_kw_only_true
+        files:
+          src/models.py: |
+            from dataclasses import dataclass
+            @dataclass(kw_only=True)
+            class Event:
+                id: str
+    fail:
+      - name: plain_dataclass_without_kw_only
+        files:
+          src/models.py: |
+            from dataclasses import dataclass
+            @dataclass
+            class Event:
+                id: str
+        expect:
+          - file: src/models.py
+            symbol: Event
+
+  core-functions-typed-and-bounded:
+    pass:
+      - name: typed_short_core_function
+        files:
+          src/__init__.py: ""
+          src/core/__init__.py: ""
+          src/core/calc.py: |
+            def add(a: int, b: int) -> int:
+                return a + b
+    fail:
+      - name: untyped_param_and_missing_return
+        files:
+          src/__init__.py: ""
+          src/core/__init__.py: ""
+          src/core/calc.py: |
+            def add(a, b: int):
+                return a + b
+        expect:
+          - file: src/core/calc.py
+            symbol: add

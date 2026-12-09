@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,9 @@ VALID_SEVERITIES: frozenset[str] = frozenset({"error", "warning", "info"})
 VALID_CONFIDENCES: frozenset[str] = frozenset({"high", "medium", "low"})
 VALID_USAGE_KINDS: tuple[str, ...] = ("call", "attribute", "load", "inherits")
 VALID_RESTRICT_MODES: frozenset[str] = frozenset({"direct", "transitive"})
+VALID_ARG_KINDS: frozenset[str] = frozenset(
+    {"fstring", "str_concat", "str_format", "literal", "starred"}
+)
 
 PRESET_CAPABILITIES: dict[str, dict[str, Any]] = {
     "forbid_import_path": {
@@ -46,6 +50,27 @@ PRESET_CAPABILITIES: dict[str, dict[str, Any]] = {
             "suggest",
         ],
     },
+    "call_contract": {
+        "summary": (
+            "Enforce argument, keyword, async, and loop constraints at resolved call sites."
+        ),
+        "required": ["targets", "at least one call constraint"],
+        "optional": [
+            "allow_in",
+            "forbid_in",
+            "require_kwargs",
+            "forbid_kwargs",
+            "require_kwarg_values",
+            "forbid_kwarg_values",
+            "min_args",
+            "max_args",
+            "forbid_arg_kinds",
+            "forbid_arg_regex",
+            "forbid_in_async",
+            "forbid_in_loop",
+            "suggest",
+        ],
+    },
     "require_contract": {
         "summary": "Enforce semantic contracts on symbols selected by `where`.",
         "required": ["where", "one of: require_any | require_all | forbid"],
@@ -64,6 +89,11 @@ PRESET_CAPABILITIES: dict[str, dict[str, Any]] = {
             "has_parameter_annotation",
             "has_parameter_default_call",
             "has_decorator",
+            "has_decorator_kwarg",
+            "decorator_kwarg_values",
+            "require_typed_params",
+            "require_return_annotation",
+            "max_lines",
         ],
     },
     "dead_symbols": {
@@ -87,9 +117,14 @@ CAPABILITY_BOUNDARIES: dict[str, list[str]] = {
         "Transitive module import paths (with TYPE_CHECKING and lazy-import filtering)",
         "Library encapsulation boundaries (direct or transitive, with allow_symbols)",
         "Resolved symbol usage across aliases, re-exports, & inheritance (call/attribute/load)",
-        "Decorator & callable parameter contracts (annotations, Depends defaults)",
+        "Call-site argument contracts (kwargs, literal values, f-string/concat SQL, async/loops)",
+        "Decorator, parameter-type, return-type, line-budget, & inheritance contracts",
         "Entry-point reachability & dead symbols with dynamic_escapes confidence",
-        "Custom multi-table joins over the 9 fact tables via read-only Tier 2 SQL (query:)",
+        (
+            "Anti-cheating suppression control "
+            "(inline ignore disabled unless allow_inline_ignore=true)"
+        ),
+        "Custom multi-table joins over the fact tables via read-only Tier 2 SQL (query:)",
     ],
     "cannot_check": [
         "Runtime-computed values or dynamic strings (e.g., eval(user_input))",
@@ -110,6 +145,8 @@ _TOP_LEVEL_META_KEYS = {
     "config",
     "query",
     "suggest",
+    "allow_inline_ignore",
+    "require_ignore_reason",
     "tests",
 }
 
@@ -151,6 +188,25 @@ _PRESET_ALLOWED_KEYS: dict[str, set[str]] = {
         "forbid_in_modules",
         "suggest",
     },
+    "call_contract": {
+        "targets",
+        "target_symbols",
+        "allow_in",
+        "allow_in_modules",
+        "forbid_in",
+        "forbid_in_modules",
+        "require_kwargs",
+        "forbid_kwargs",
+        "require_kwarg_values",
+        "forbid_kwarg_values",
+        "min_args",
+        "max_args",
+        "forbid_arg_kinds",
+        "forbid_arg_regex",
+        "forbid_in_async",
+        "forbid_in_loop",
+        "suggest",
+    },
     "require_contract": {
         "where",
         "require_any",
@@ -185,6 +241,11 @@ _CONTRACT_CLAUSE_KEYS = {
     "has_parameter_annotation",
     "has_parameter_default_call",
     "has_decorator",
+    "has_decorator_kwarg",
+    "decorator_kwarg_values",
+    "require_typed_params",
+    "require_return_annotation",
+    "max_lines",
 }
 _DEAD_ENTRYPOINT_KEYS = {"modules", "symbols", "decorators"}
 
@@ -226,6 +287,8 @@ class RuleSpec:
     query: str | None = None
     suggest: str | None = None
     description: str | None = None
+    allow_inline_ignore: bool = False
+    require_ignore_reason: bool = True
     tests: RuleTests = field(default_factory=RuleTests)
     source_path: str | None = None
 
@@ -246,9 +309,61 @@ def _as_bool(value: Any, field_name: str, rule_id: str) -> bool:
     raise RuleValidationError(f"Rule '{rule_id}': field '{field_name}' must be a boolean.")
 
 
+def _as_non_neg_int(value: Any, field_name: str, rule_id: str, min_val: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < min_val:
+        raise RuleValidationError(
+            f"Rule '{rule_id}': field '{field_name}' must be an integer >= {min_val}."
+        )
+    return value
+
+
+def _as_scalar_dict(value: Any, field_name: str, rule_id: str) -> dict[str, Any]:
+    if not isinstance(value, dict) or not value:
+        raise RuleValidationError(
+            f"Rule '{rule_id}': field '{field_name}' must be a non-empty mapping."
+        )
+    out: dict[str, Any] = {}
+    for k, v in value.items():
+        if not isinstance(k, str) or not k.strip():
+            raise RuleValidationError(
+                f"Rule '{rule_id}': keys in '{field_name}' must be non-empty strings."
+            )
+        if not (isinstance(v, (str, int, float, bool)) or v is None):
+            raise RuleValidationError(
+                f"Rule '{rule_id}': value for '{field_name}.{k}' must be a scalar."
+            )
+        out[k] = v
+    return out
+
+
+def _as_regex_dict(value: Any, field_name: str, rule_id: str) -> dict[str, str]:
+    if not isinstance(value, dict) or not value:
+        raise RuleValidationError(
+            f"Rule '{rule_id}': field '{field_name}' must be a non-empty mapping."
+        )
+    out: dict[str, str] = {}
+    for k, v in value.items():
+        if not isinstance(k, (str, int)) or isinstance(k, bool):
+            raise RuleValidationError(
+                f"Rule '{rule_id}': keys in '{field_name}' must be arg indices or kwarg names."
+            )
+        if not isinstance(v, str) or not v:
+            raise RuleValidationError(
+                f"Rule '{rule_id}': regex for '{field_name}.{k}' must be a non-empty string."
+            )
+        try:
+            re.compile(v)
+        except re.error as exc:
+            raise RuleValidationError(
+                f"Rule '{rule_id}': invalid regex in '{field_name}.{k}': {exc}"
+            ) from exc
+        out[str(k)] = v
+    return out
+
+
 def _validate_clause_dict(
     raw: Any, section: str, rule_id: str
-) -> dict[str, list[str]]:
+) -> dict[str, Any]:
     if not isinstance(raw, dict) or not raw:
         raise RuleValidationError(
             f"Rule '{rule_id}': '{section}' must be a non-empty mapping."
@@ -259,7 +374,17 @@ def _validate_clause_dict(
             f"Rule '{rule_id}': unknown keys in '{section}': {sorted(unknown)}. "
             f"Allowed: {sorted(_CONTRACT_CLAUSE_KEYS)}."
         )
-    return {k: _as_str_list(v, f"{section}.{k}", rule_id) for k, v in raw.items()}
+    out: dict[str, Any] = {}
+    for k, v in raw.items():
+        if k == "decorator_kwarg_values":
+            out[k] = _as_scalar_dict(v, f"{section}.{k}", rule_id)
+        elif k in {"require_typed_params", "require_return_annotation"}:
+            out[k] = _as_bool(v, f"{section}.{k}", rule_id)
+        elif k == "max_lines":
+            out[k] = _as_non_neg_int(v, f"{section}.{k}", rule_id, min_val=1)
+        else:
+            out[k] = _as_str_list(v, f"{section}.{k}", rule_id)
+    return out
 
 
 def _parse_tests(raw_tests: Any, rule_id: str) -> RuleTests:
@@ -399,6 +524,12 @@ def validate_rule_dict(raw: dict[str, Any], source_path: str | None = None) -> R
     top_suggest = raw.get("suggest")
     if top_suggest is not None and not isinstance(top_suggest, str):
         raise RuleValidationError(f"Rule '{rule_id}': 'suggest' must be a string.")
+    allow_inline_ignore = _as_bool(
+        raw.get("allow_inline_ignore", False), "allow_inline_ignore", rule_id
+    )
+    require_ignore_reason = _as_bool(
+        raw.get("require_ignore_reason", True), "require_ignore_reason", rule_id
+    )
 
     if query is not None:
         if not isinstance(query, str) or not query.strip():
@@ -421,6 +552,8 @@ def validate_rule_dict(raw: dict[str, Any], source_path: str | None = None) -> R
             query=query,
             suggest=top_suggest,
             description=description,
+            allow_inline_ignore=allow_inline_ignore,
+            require_ignore_reason=require_ignore_reason,
             tests=tests,
             source_path=source_path,
         )
@@ -475,6 +608,8 @@ def validate_rule_dict(raw: dict[str, Any], source_path: str | None = None) -> R
         query=None,
         suggest=suggest,
         description=description,
+        allow_inline_ignore=allow_inline_ignore,
+        require_ignore_reason=require_ignore_reason,
         tests=tests,
         source_path=source_path,
     )
@@ -572,6 +707,95 @@ def _normalize_preset_config(
                 _as_str_list(raw_forbid, "forbid_in", rule_id) if raw_forbid is not None else []
             ),
             "kinds": kinds,
+        }
+
+    if preset == "call_contract":
+        raw_targets = _pick_alias(
+            cfg, "targets", "target_symbols", rule_id, required=True, preset=preset
+        )
+        raw_allow = _pick_alias(cfg, "allow_in", "allow_in_modules", rule_id)
+        raw_forbid = _pick_alias(cfg, "forbid_in", "forbid_in_modules", rule_id)
+
+        constraint_keys = {
+            "require_kwargs",
+            "forbid_kwargs",
+            "require_kwarg_values",
+            "forbid_kwarg_values",
+            "min_args",
+            "max_args",
+            "forbid_arg_kinds",
+            "forbid_arg_regex",
+            "forbid_in_async",
+            "forbid_in_loop",
+        }
+        if not any(k in cfg for k in constraint_keys):
+            raise RuleValidationError(
+                f"Rule '{rule_id}': 'call_contract' requires at least one constraint "
+                f"({sorted(constraint_keys)})."
+            )
+
+        forbid_arg_kinds = (
+            _as_str_list(cfg["forbid_arg_kinds"], "forbid_arg_kinds", rule_id)
+            if "forbid_arg_kinds" in cfg
+            else []
+        )
+        bad_arg_kinds = set(forbid_arg_kinds) - VALID_ARG_KINDS
+        if bad_arg_kinds:
+            raise RuleValidationError(
+                f"Rule '{rule_id}': invalid forbid_arg_kinds {sorted(bad_arg_kinds)}. "
+                f"Allowed: {sorted(VALID_ARG_KINDS)}."
+            )
+
+        return {
+            "target_symbols": _as_str_list(raw_targets, "targets", rule_id),
+            "allow_in_modules": (
+                _as_str_list(raw_allow, "allow_in", rule_id) if raw_allow is not None else []
+            ),
+            "forbid_in_modules": (
+                _as_str_list(raw_forbid, "forbid_in", rule_id) if raw_forbid is not None else []
+            ),
+            "require_kwargs": (
+                _as_str_list(cfg["require_kwargs"], "require_kwargs", rule_id)
+                if "require_kwargs" in cfg
+                else []
+            ),
+            "forbid_kwargs": (
+                _as_str_list(cfg["forbid_kwargs"], "forbid_kwargs", rule_id)
+                if "forbid_kwargs" in cfg
+                else []
+            ),
+            "require_kwarg_values": (
+                _as_scalar_dict(cfg["require_kwarg_values"], "require_kwarg_values", rule_id)
+                if "require_kwarg_values" in cfg
+                else {}
+            ),
+            "forbid_kwarg_values": (
+                _as_scalar_dict(cfg["forbid_kwarg_values"], "forbid_kwarg_values", rule_id)
+                if "forbid_kwarg_values" in cfg
+                else {}
+            ),
+            "min_args": (
+                _as_non_neg_int(cfg["min_args"], "min_args", rule_id)
+                if "min_args" in cfg
+                else None
+            ),
+            "max_args": (
+                _as_non_neg_int(cfg["max_args"], "max_args", rule_id)
+                if "max_args" in cfg
+                else None
+            ),
+            "forbid_arg_kinds": forbid_arg_kinds,
+            "forbid_arg_regex": (
+                _as_regex_dict(cfg["forbid_arg_regex"], "forbid_arg_regex", rule_id)
+                if "forbid_arg_regex" in cfg
+                else {}
+            ),
+            "forbid_in_async": _as_bool(
+                cfg.get("forbid_in_async", False), "forbid_in_async", rule_id
+            ),
+            "forbid_in_loop": _as_bool(
+                cfg.get("forbid_in_loop", False), "forbid_in_loop", rule_id
+            ),
         }
 
     if preset == "require_contract":

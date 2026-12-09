@@ -30,15 +30,15 @@
 - Implement `pyward test-rules` to spin up isolated in-memory/temp workspaces per fixture, run the extractor + rule evaluator, and assert exact diagnostic matches (rule ID, target symbol/file, and expected witness path hops).
 - Enable a fast TDD loop where coding agents draft a rule + fixtures and iterate until `pyward test-rules` passes.
 
-### M4 — Framework Entry-Point Packs & Diff Mode (`--diff`)
-- Ship declarative entry-point packs populating `entrypoints(symbol_id, reason, pack)`:
-  - `fastapi` (`@router.get`/`post`/`put`/`delete`/`patch`, `Depends(...)`, lifespan handlers)
-  - `pytest` (`test_*` functions, `Test*` classes, `@pytest.fixture`)
-  - `pydantic` (`BaseModel` subclasses, `@field_validator`, `@model_validator`)
-  - `cli-main` (`if __name__ == "__main__":`, Click/Typer `@*.command()`)
-  - `pyproject-scripts` (`[project.scripts]` / `[project.entry-points]` in `pyproject.toml`)
-- Confidence scoring using `dynamic_escapes` (`getattr`, `importlib.import_module`, `globals()`, dynamic `__all__`, `*` imports) so rules never silently hide uncertainty or flood teams with false positives.
-- Implement `pyward check --diff <base_ref>` to diff violations between `<base_ref>` and the working tree, catching **newly introduced dead symbols and new architectural boundary regressions** without noisy legacy backlogs.
+### M4 — Framework Entry-Point Packs & Diff Mode (`--diff`) *(Complete)*
+- Populated `entrypoints(symbol_id, reason, pack)` for `fastapi`, `pytest`, `pydantic`, `cli-main` (`if __name__ == "__main__":` + CLI decorators), and `pyproject-scripts` (`pyproject.toml` scripts/entry-points).
+- Confidence scoring using `dynamic_escapes` (`getattr`, `importlib.import_module`, `globals()`, dynamic `__all__`, `*` imports).
+- Implemented `pyward check --diff <base_ref>` via `git archive` snapshots and line-shift-tolerant violation fingerprinting.
+
+### M5 — Category C Call Contracts & Anti-Cheating Suppression Control *(Complete)*
+- Upgraded to Schema v2 (`call_sites`, `modules.has_main_guard`, `symbols.is_async`, `symbols.return_annotation_expr`).
+- Refined UX (`kind:`, `restrict_import`, `forbid_usage`, companion `*_test.yaml` files) and added **`call_contract`** + `require_contract` hygiene clauses (`decorator_kwarg_values`, `require_typed_params`, `require_return_annotation`, `max_lines`).
+- Added per-rule inline suppression control (`allow_inline_ignore: false` by default, requiring `-- <reason>` when enabled).
 
 ### Stage 1 Exit Criteria
 - Run `pyward` on a real company / medium-to-large Python repository.

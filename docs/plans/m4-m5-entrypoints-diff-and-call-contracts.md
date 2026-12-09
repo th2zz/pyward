@@ -1,6 +1,6 @@
 # Milestone 4 & 5 Plan: Entry-Point Packs, `--diff` Gating, Category C Call Contracts & Suppression Control
 
-**Status:** In Progress  
+**Status:** Complete  
 **Goal:** Complete Stage 1's 6-kind rule engine and PR-gating workflow for software-factory agent loops.
 
 ---

@@ -1,0 +1,55 @@
+rules:
+  - id: httpx-require-timeout
+    kind: call_contract
+    targets: ["httpx:get", "httpx:post", "httpx:put", "httpx:delete", "httpx:request"]
+    require_kwargs: ["timeout"]
+    message: "Every httpx request must pass an explicit timeout=."
+    suggest: "Pass timeout=10.0 (or a shared client timeout) to avoid hanging workers."
+
+  - id: no-subprocess-shell-true
+    kind: call_contract
+    targets: ["subprocess:run", "subprocess:call", "subprocess:Popen"]
+    forbid_kwarg_values:
+      shell: true
+    message: "Never pass shell=True to subprocess; pass an argument list instead."
+    suggest: "Pass a list of arguments and remove shell=True."
+
+  - id: no-dynamic-sql-strings
+    kind: call_contract
+    targets: ["*.execute", "sqlalchemy:text"]
+    forbid_arg_kinds: ["fstring", "str_concat", "str_format"]
+    message: "Do not interpolate SQL strings; use bound query parameters."
+
+  - id: no-blocking-io-in-async
+    kind: call_contract
+    targets: ["time:sleep", "requests:**"]
+    forbid_in_async: true
+    message: "Do not call blocking I/O inside async functions."
+    suggest: "Use asyncio.sleep() or an async HTTP client."
+
+  - id: no-http-in-loops
+    kind: call_contract
+    targets: ["httpx:get", "httpx:post", "requests:get", "requests:post"]
+    forbid_in_loop: true
+    message: "Avoid synchronous/individual HTTP calls inside loops (batch or gather instead)."
+
+  - id: dataclass-require-kw-only
+    kind: require_contract
+    where:
+      symbol_kind: class
+      decorated_with: ["dataclass", "dataclasses.dataclass"]
+    require_all:
+      decorator_kwarg_values:
+        kw_only: true
+    message: "Dataclasses must specify kw_only=True to prevent positional-argument fragility."
+
+  - id: core-functions-typed-and-bounded
+    kind: require_contract
+    where:
+      in_modules: "src.core.**"
+      symbol_kind: ["function", "async_function"]
+    require_all:
+      require_typed_params: true
+      require_return_annotation: true
+      max_lines: 50
+    message: "Core functions must have full type annotations and stay under 50 lines."
