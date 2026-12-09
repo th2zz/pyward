@@ -42,3 +42,13 @@ Adopt the **two-tier declarative model** and explicitly omit imperative Python p
 
 - **Positive:** Rules are human-readable in code review, safe to execute untrusted (`PRAGMA query_only = ON`, no arbitrary Python execution), inspectable via `pyward presets`, and cleanly portable to the **Stage 2 Rust engine** without embedding a Python interpreter.
 - **Trade-off:** ~5% of edge-case bespoke policies require Tier 2 `query:` SQL instead of a Python callback. We accept this trade-off deliberately; any recurring Tier 2 pattern can promote into a declarative Tier 1 clause after real-repo validation.
+
+## Prior Art & Positioning (Why SQLite + Two-Tier YAML/SQL)
+
+The underlying paradigm — extracting source code into normalized relational fact tables — is mature, battle-tested prior art used by **CodeQL** (GitHub/Semmle), **Meta Glean**, **Soufflé / Doop** (Datalog), and **Google Kythe**, while dev tools such as **mypy** (`--sqlite-cache`) and **coverage.py** rely on SQLite for zero-dependency local indexing and caching.
+
+What makes `pyward` distinct in the Python ecosystem is the combination of four design choices:
+1. **Standard SQLite SQL instead of a proprietary DSL or Python AST plugins:** Engineers and coding agents already speak SQLite SQL fluently — unlike QL/Datalog or fragile, unsafe imperative visitor callbacks — and it runs identically under Python's stdlib `sqlite3` (Stage 1) and Rust's bundled `rusqlite` (Stage 2).
+2. **Two tiers over one compact 10-table schema:** 6 readable Tier 1 YAML rule kinds handle ~95% of everyday policies cleanly, while Tier 2 `query:` SQL handles bespoke multi-table joins and fine-grained per-library exemption matrices without bloating the YAML schema.
+3. **Lightweight pre-commit scope:** Bridges the middle gap between single-file syntactic linters (`ruff`, `ast-grep`) and heavy security/CI platforms (`CodeQL`, `Semgrep`) in one cross-file Python fact graph.
+4. **Agent-ready TDD & anti-cheating guardrails:** Built-in `pyward test-rules` multi-file fixtures and `allow_inline_ignore: false` defaults treat coding agents as both rule authors and constrained code authors.

@@ -21,6 +21,9 @@ Python files ──► Fact Extractor (per-file AST + cross-file resolver, cache
                Witness Path Builder + Diff Filter (--diff) ──► text / json / sarif
 ```
 
+### Why SQLite & Two-Tier Rules?
+Modeling code as relational tables follows proven prior art (**CodeQL**, **Glean**, **Kythe**), adapted specifically for fast Python pre-commit and coding-agent workflows ([ADR 0001](adr/0001-declarative-six-kind-rule-model-and-sql-escape-hatch.md)). Tier 1 YAML presets handle ~95% of architectural boundaries, call contracts, and entry-point dead code cleanly, while Tier 2 read-only SQLite SQL (`query:`) handles bespoke multi-table joins and per-library exemption matrices without forcing users or agents to learn a proprietary query language.
+
 ### Python 3.14 & 3.15 Semantics
 - **Deferred annotations (PEP 749, Python 3.14):** Type annotations on functions, parameters, and attributes are extracted into `parameters.annotation_expr` / `annotation_symbol_id` and `refs` (`ref_kind = 'annotation'`) *without* assuming eager runtime evaluation at module import time. Rules can distinguish runtime dependencies from annotation-only references.
 - **Lazy imports (PEP 810, Python 3.15):** `lazy import ...` / `lazy from ... import ...` statements (as well as function-local imports inside `in_symbol_id IS NOT NULL`) set `imports.is_lazy = 1`. Architectural rules can choose whether lazy or `TYPE_CHECKING` imports (`is_type_checking = 1`) count toward forbidden dependency paths.

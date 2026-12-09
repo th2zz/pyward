@@ -59,6 +59,7 @@ repos:
 
 - **`ast-grep`** sees syntax (`foo.bar()`), not resolved symbols across files, aliases (`from httpx import get as http_get`), `__init__.py` re-exports, class inheritance, or transitive import paths.
 - **`import-linter` / `tach`** check module import edges, not symbol-level library exemptions (`httpx:*Error`), `os.environ` / `BaseSettings` centralization, call-argument contracts (`timeout=`), or PR-diff dead code.
+- **CodeQL / Datalog engines** also model code relationally, but require heavy CI infrastructure and custom query languages (`QL`/Datalog); `pyward` pairs 6 lightweight YAML rule kinds with standard read-only SQLite SQL over a single 10-table fact graph so both engineers and coding agents can write and test rules in pre-commit (see [ADR 0001](./docs/adr/0001-declarative-six-kind-rule-model-and-sql-escape-hatch.md)).
 - **Ruff** has no user-defined custom rule plugin API and runs per-file by design.
 
 ---
