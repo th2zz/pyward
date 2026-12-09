@@ -1,6 +1,6 @@
 # Milestone 2 & 3 Plan: Two-Tier Rule Engine, Witness Paths & Inline Test Runner
 
-**Status:** In Progress  
+**Status:** Complete  
 **Targets:** `pyward check`, `pyward test-rules`, `pyward presets`
 
 ---

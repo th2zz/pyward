@@ -1,6 +1,6 @@
 # Milestone 1 Plan: Fact Extractor & SQLite Store
 
-**Status:** In Progress  
+**Status:** Complete  
 **Target:** `pyward facts <path>` extracting all 9 core fact tables incrementally into SQLite with cross-file symbol resolution.
 
 ---

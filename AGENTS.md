@@ -13,7 +13,7 @@ All design documents, milestone plans, Architecture Decision Records (ADRs), and
 - `src/pyward/` — Python package source code
 - `tests/` — Pytest test suite
 - `docs/` — Persisted design docs, milestone plans, ADRs, and dev notes
-- `ROADMAP.md` — High-level 3-stage project roadmap (M1–M4 and Stage 2–3)
+- `ROADMAP.md` — High-level 3-stage project roadmap (M1–M5 and Stage 2–3)
 
 ## Development & Verification Commands
 
@@ -23,4 +23,7 @@ Run inside the repository root:
 uv sync --dev
 uv run pytest
 uv run ruff check .
+uv run pyward test-rules .pyward/rules
+uv run pyward test-rules examples/rules
+uv run pyward check .
 ```

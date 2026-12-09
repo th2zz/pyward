@@ -333,7 +333,7 @@ def _run_presets(args: argparse.Namespace) -> int:
     payload = {
         "presets": PRESET_CAPABILITIES,
         "tier2_escape_hatch": (
-            "Use `query:` (read-only SQLite SQL over the 9 fact tables) when Tier 1 presets "
+            "Use `query:` (read-only SQLite SQL over the 10 fact tables) when Tier 1 presets "
             "cannot express a custom multi-table join."
         ),
         "boundaries": CAPABILITY_BOUNDARIES,

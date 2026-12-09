@@ -1,6 +1,6 @@
 # Fact Schema & Rule Engine Design (Stage 1)
 
-`pyward` models a Python codebase as a **small, normalized relational database** of cross-file semantic facts. Every built-in check (dead code, transitive import boundaries) and every user- or agent-authored custom rule queries the **same 9 fact tables** plus a derived `entrypoints` relation.
+`pyward` models a Python codebase as a **small, normalized relational database** of cross-file semantic facts. Every built-in check (dead code, transitive import boundaries) and every user- or agent-authored custom rule queries the **same 10 fact tables** plus a derived `entrypoints` relation.
 
 ---
 
@@ -10,7 +10,7 @@
 Python files ──► Fact Extractor (per-file AST + cross-file resolver, cached by SHA-256)
                       │
                       ▼
-               9 Core Fact Tables (SQLite)
+               10 Core Fact Tables (SQLite)
                       │
                       ├──► Entry-Point Packs ──► entrypoints(symbol_id, reason, pack)
                       │
@@ -205,7 +205,7 @@ For example, the `fastapi` pack marks any function/method with a `decorators` ro
 
 ## 3. Two-Tier Rule Model & 4 Concrete Examples
 
-Every rule file supports inline `tests.pass` and `tests.fail` multi-file fixtures, validated by `pyward test-rules`.
+Every rule file supports inline `tests.pass` and `tests.fail` multi-file fixtures (or companion `*_test.yaml` files), validated by `pyward test-rules`. See [rule-capabilities.md](rule-capabilities.md) for the full 6-kind Tier 1 catalog.
 
 ### Example 1 — Transitive Import Boundary (Tier 1 YAML Preset)
 

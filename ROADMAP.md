@@ -4,28 +4,31 @@
 
 ---
 
-## Stage 1 — Python Prototype (Validate Fact Schema & Rule Ergonomics)
+## Stage 1 — Python Prototype (Validate Fact Schema & Rule Ergonomics) *(Complete — v0.1.0)*
 
 **Stack:** Python 3.12+, `uv`, stdlib `ast`, SQLite (with recursive CTEs), `pyyaml`.  
-**Goal:** Prove the 9-table fact schema and two-tier rule model on real repositories before committing to Rust data structures.
+**Goal:** Prove the 10-table fact schema (Schema v2) and two-tier rule model on real repositories before committing to Rust data structures.
 
-### M1 — Fact Extractor & SQLite Store
+### M1 — Fact Extractor & SQLite Store *(Complete)*
 - Discover Python source files respecting `.gitignore` and project excludes.
 - Parse modules using stdlib `ast`, preserving support for Python 3.14 deferred annotations (PEP 749) and 3.15 lazy imports (PEP 810) at the syntax/metadata level.
-- Resolve relative and absolute imports, `__init__.py` re-exports (`reexports`), lexical aliases, class inheritance (`inherits`), decorators (`decorators`), parameter annotations & default calls (`parameters`), resolved symbol references (`references`), and dynamic escape hatches (`dynamic_escapes`).
+- Resolve relative and absolute imports, `__init__.py` re-exports (`reexports`), lexical aliases, class inheritance (`inherits`), decorators (`decorators`), parameter annotations & default calls (`parameters`), resolved symbol references (`refs`), and dynamic escape hatches (`dynamic_escapes`).
 - Implement content-hash per-file caching in `.pyward/cache.sqlite` so unchanged files are not re-parsed on warm runs.
 - Expose `pyward facts <path>` to inspect extracted tables and resolution stats.
 
-### M2 — Two-Tier Rule Engine & Witness Paths
-- **Tier 1 (High-level YAML presets):** Implement declarative presets covering ~80% of common rules and compiling down to SQLite queries / recursive CTEs:
+### M2 — Two-Tier Rule Engine & Witness Paths *(Complete)*
+- **Tier 1 (High-level YAML presets):** Implement declarative presets covering ~80–95% of common rules and compiling down to SQLite queries / recursive CTEs (later expanded in M2.5 and M5 to the 6 core rule kinds):
   - `forbid_import_path` (with `ignore_type_checking` and `ignore_lazy` options)
-  - `forbid_call` (alias- and re-export-aware)
+  - `restrict_import` (dependency encapsulation with allow-lists and optional direct vs. transitive mode)
+  - `forbid_usage` / `forbid_call` (alias- and re-export-aware)
+  - `call_contract` (scoped argument/kwarg/keyword-only checks)
+  - `require_contract` (structural invariants and hygiene clauses)
   - `dead_symbols` (entry-point reachability)
-- **Tier 2 (Raw SQL escape hatch):** Allow power users and coding agents to author arbitrary read-only SQL/CTE queries directly against the 9 fact tables + `entrypoints`.
+- **Tier 2 (Raw SQL escape hatch):** Allow power users and coding agents to author arbitrary read-only SQL/CTE queries directly against the 10 fact tables + `entrypoints`.
 - **Shortest-path witness reconstruction:** Automatically reconstruct ordered hop-by-hop witness paths (`controller.py:4 -> helper.py:2 -> router.py:1`) with exact `file:line:col` spans for transitive violations.
 - **Agent-ready output:** Support `text`, `json`, and `sarif` output formats via `pyward check`.
 
-### M3 — First-Class Rule Test Runner (`pyward test-rules`)
+### M3 — First-Class Rule Test Runner (`pyward test-rules`) *(Complete)*
 - Allow every rule YAML file to embed inline multi-file `tests.pass` and `tests.fail` virtual project fixtures.
 - Implement `pyward test-rules` to spin up isolated in-memory/temp workspaces per fixture, run the extractor + rule evaluator, and assert exact diagnostic matches (rule ID, target symbol/file, and expected witness path hops).
 - Enable a fast TDD loop where coding agents draft a rule + fixtures and iterate until `pyward test-rules` passes.
@@ -63,7 +66,7 @@
 
 **Goal:** Make `pyward` effortless to adopt in any Python repo and coding-agent workflow.
 
-- Official `pre-commit` hook repository (`.pre-commit-hooks.yaml`).
+- Official `pre-commit` hook repository (`.pre-commit-hooks.yaml`) *(shipped in v0.1.0)*.
 - Official GitHub Action with PR diff gating (`--diff`) and SARIF upload for GitHub Code Scanning.
 - Curated starter rule packs (layered architecture, clean FastAPI/Django boundaries, forbidden legacy migrations, PR dead-code gate).
 - Coding-agent skill and prompt templates for turning plain-English team conventions into reviewed `pyward` rules and `test-rules` fixtures.
