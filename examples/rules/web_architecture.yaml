@@ -10,16 +10,16 @@ rules:
   # 2. Library encapsulation (direct imports + symbol/module exceptions)
   - id: restrict-client-libraries-to-datasource
     kind: restrict_import
-    targets: ["cassandra.**", "elasticsearch.**", "httpx.**", "pulsar.**"]
+    targets: ["sqlalchemy.**", "redis.**", "httpx.**", "kafka.**"]
     allow_in: ["src.datasource.**", "src.models.**", "src.errors.**"]
     allow_symbols:
       - "httpx:*Error"
-      - "cassandra.cqlengine.models:**"
+      - "sqlalchemy.orm:**"
     message: "Import external client libraries in src.datasource and share them via a datasource."
     suggest: "Call a shared datasource in src.datasource instead of importing the client directly."
 
   # 3. Centralized config (catches calls, os.environ[...], and BaseSettings subclasses)
-  - id: centralize-settings-in-datawarehouse-config
+  - id: centralize-settings-in-app-config
     kind: forbid_usage
     targets:
       - "os:getenv"
@@ -28,5 +28,5 @@ rules:
       - "dotenv:load_dotenv"
       - "pydantic_settings:BaseSettings"
     allow_in: ["src.config.**"]
-    message: "Read settings from datawarehouse_config instead of reading env vars directly."
-    suggest: "Add the setting to datawarehouse_config in src.config and inject/import it."
+    message: "Read settings from app_settings instead of reading env vars directly."
+    suggest: "Add the setting to app_settings in src.config and inject/import it."

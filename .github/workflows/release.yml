@@ -77,6 +77,13 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Enable long paths on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          git config --global core.longpaths true
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Build binary wheel with maturin
         uses: PyO3/maturin-action@v1
         with:

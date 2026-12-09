@@ -55,7 +55,7 @@ rule_tests:
             from src.datasource.http import fetch
             def list_users():
                 return fetch()
-      - name: router_imports_httpx_error_and_models_imports_cassandra_models
+      - name: router_imports_httpx_error_and_models_imports_orm_base
         files:
           src/__init__.py: ""
           src/routers/__init__.py: ""
@@ -63,7 +63,7 @@ rule_tests:
             from httpx import HTTPStatusError
           src/models/__init__.py: ""
           src/models/record.py: |
-            from cassandra.cqlengine.models import Model
+            from sqlalchemy.orm import DeclarativeBase
     fail:
       - name: router_imports_httpx_directly
         files:
@@ -75,16 +75,16 @@ rule_tests:
                 return httpx.get("https://example.com")
         expect:
           - file: src/routers/users.py
-      - name: controller_imports_pulsar_client
+      - name: controller_imports_kafka_client
         files:
           src/__init__.py: ""
           src/controllers/__init__.py: ""
           src/controllers/sync.py: |
-            from pulsar import Client
+            from kafka import KafkaProducer
         expect:
           - file: src/controllers/sync.py
 
-  centralize-settings-in-datawarehouse-config:
+  centralize-settings-in-app-config:
     pass:
       - name: config_module_uses_env_and_base_settings
         files:
@@ -93,20 +93,20 @@ rule_tests:
           src/config/settings.py: |
             import os
             from pydantic_settings import BaseSettings
-            class DatawarehouseConfig(BaseSettings):
+            class AppSettings(BaseSettings):
                 token: str = os.getenv("TOKEN", "")
                 extra: str = os.environ["EXTRA"]
-            datawarehouse_config = DatawarehouseConfig()
-      - name: controller_reads_datawarehouse_config
+            app_settings = AppSettings()
+      - name: controller_reads_app_settings
         files:
           src/__init__.py: ""
           src/config/__init__.py: ""
-          src/config/settings.py: "datawarehouse_config = object()\n"
+          src/config/settings.py: "app_settings = object()\n"
           src/controllers/__init__.py: ""
           src/controllers/jobs.py: |
-            from src.config.settings import datawarehouse_config
+            from src.config.settings import app_settings
             def run():
-                return datawarehouse_config
+                return app_settings
     fail:
       - name: controller_subscripts_os_environ
         files:
