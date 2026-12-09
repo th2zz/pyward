@@ -52,12 +52,12 @@
 
 ## Stage 2 — Rust Core & Zero-Friction Python Distribution
 
-**Goal:** Achieve Ruff-like speed across large monorepos while keeping exact rule compatibility with Stage 1.
+**Goal:** Achieve Ruff-like speed across large monorepos while keeping exact rule and Schema v2 compatibility with Stage 1. *(See [docs/plans/stage2-rust-core.md](./docs/plans/stage2-rust-core.md) and [docs/adr/0003-stage2-full-rust-rewrite-strategy.md](./docs/adr/0003-stage2-full-rust-rewrite-strategy.md).)*
 
-- **Rust Fact Extractor:** Port the validated fact extractor to Rust using an exact-pinned `ruff_python_parser` crate, `rayon` parallel parsing, and content-hashed incremental caching.
-- **Relational / Datalog Evaluator:** Replace or accelerate query evaluation with an embedded Rust relational/Datalog evaluator (e.g., `ascent` or a custom semi-naive evaluator with shortest-path witness reconstruction).
-- **Golden Conformance Suite:** Keep the entire Stage 1 YAML rule spec and `test-rules` fixture suite as a strict golden conformance suite for the Rust engine.
-- **Zero-Friction Distribution:** Package with `maturin` so Python users can run `uvx pyward` or `pip install pyward` with no Rust toolchain required.
+- **Rust Fact Extractor & Linker:** Port Pass 1 & Pass 2 to Rust using an exact-pinned `ruff_python_parser` crate, `rayon` parallel parsing, and SHA-256 `file_cache` incremental caching.
+- **Native Tier 1 Evaluator + Bundled SQLite Tier 2:** Evaluate the 6 Tier 1 rule kinds natively in Rust (with BFS shortest-path witness reconstruction) and retain bundled SQLite (`rusqlite`, `PRAGMA query_only = ON`) so Schema v2 persistence, `pyward facts --sql`, and Tier 2 `query:` YAML rules remain 100% compatible.
+- **Golden Conformance Suite:** Keep the entire Stage 1 YAML rule spec, CLI contract, and `test-rules` fixture suite as a strict black-box conformance suite for the Rust binary.
+- **Zero-Friction Distribution:** Package with `maturin` (`bindings = "bin"`) so Python users can run `uvx pyward`, `pip install pyward`, or `.pre-commit-hooks.yaml` with no Rust toolchain required.
 - **Optional Lazy Type Bridge (Tier-2 Type Info):** If a rule explicitly queries inferred types of unannotated expressions, query `ty` or `pyright` lazily via CLI/LSP only for the affected spans — without coupling to unstable `ty_python_semantic` Rust internals.
 
 ---

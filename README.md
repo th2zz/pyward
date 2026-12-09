@@ -86,6 +86,7 @@ repos:
 **Stage 1 (Python Prototype) Complete (M1–M5):** All 6 Tier 1 YAML rule kinds, Tier 2 SQL escape hatch, incremental SQLite fact store (Schema v2), 5 framework entry-point packs (`fastapi`, `pytest`, `pydantic`, `cli-main`, `pyproject-scripts`), `--diff` PR gating, and anti-cheating suppression control are implemented and ready for real-repo validation before Stage 2 (Rust core).
 
 - See [ROADMAP.md](./ROADMAP.md) for the 3-stage plan (Stage 1 complete, Stage 2 Rust, Stage 3 OSS).
+- See [docs/adr/](./docs/adr/) and [docs/plans/stage2-rust-core.md](./docs/plans/stage2-rust-core.md) for settled Architecture Decision Records and the Stage 2 Rust rewrite blueprint.
 - See [docs/rule-capabilities.md](./docs/rule-capabilities.md) for the full 6-kind YAML reference and capability boundaries.
 - See [docs/design-facts-and-rules.md](./docs/design-facts-and-rules.md) for the SQLite fact schema and structured diagnostic JSON schema.
 - See [examples/rules/web_architecture.yaml](./examples/rules/web_architecture.yaml) and [examples/rules/agent_guardrails.yaml](./examples/rules/agent_guardrails.yaml) for real-world rule suites.
