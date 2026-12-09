@@ -36,7 +36,7 @@ ruff_python_codegen = { git = "https://github.com/astral-sh/ruff.git", tag = "0.
 ruff_python_parser = { git = "https://github.com/astral-sh/ruff.git", tag = "0.17.6" }
 ruff_source_file = { git = "https://github.com/astral-sh/ruff.git", tag = "0.17.6" }
 ruff_text_size = { git = "https://github.com/astral-sh/ruff.git", tag = "0.17.6" }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 rayon = "1"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
