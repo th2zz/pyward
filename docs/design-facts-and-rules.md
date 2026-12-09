@@ -22,8 +22,8 @@ Python files ──► Fact Extractor (per-file AST + cross-file resolver, cache
 ```
 
 ### Python 3.14 & 3.15 Semantics
-- **Deferred annotations (PEP 749, Python 3.14):** Type annotations on functions, parameters, and attributes are extracted into `parameters.annotation_expr` / `annotation_symbol_id` and `references` (`ref_kind = 'annotation'`) *without* assuming eager runtime evaluation at module import time. Rules can distinguish runtime dependencies from annotation-only references.
-- **Lazy imports (PEP 810, Python 3.15):** `lazy import ...` / `lazy from ... import ...` statements set `imports.is_lazy = 1`. Architectural rules can choose whether lazy or `TYPE_CHECKING` imports (`is_type_checking = 1`) count toward forbidden dependency paths.
+- **Deferred annotations (PEP 749, Python 3.14):** Type annotations on functions, parameters, and attributes are extracted into `parameters.annotation_expr` / `annotation_symbol_id` and `refs` (`ref_kind = 'annotation'`) *without* assuming eager runtime evaluation at module import time. Rules can distinguish runtime dependencies from annotation-only references.
+- **Lazy imports (PEP 810, Python 3.15):** `lazy import ...` / `lazy from ... import ...` statements (as well as function-local imports inside `in_symbol_id IS NOT NULL`) set `imports.is_lazy = 1`. Architectural rules can choose whether lazy or `TYPE_CHECKING` imports (`is_type_checking = 1`) count toward forbidden dependency paths.
 
 ---
 
@@ -125,7 +125,8 @@ CREATE TABLE parameters (
 );
 
 -- 8. Cross-file and intra-module references (calls, loads, annotations, attribute access)
-CREATE TABLE references (
+-- Note: Named `refs` rather than `references` because `REFERENCES` is an SQL reserved keyword.
+CREATE TABLE refs (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     from_module_id    TEXT NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
     from_symbol_id    TEXT NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
@@ -159,8 +160,8 @@ CREATE INDEX idx_reexports_target ON reexports(target_symbol_id);
 CREATE INDEX idx_inherits_base ON inherits(base_symbol_id);
 CREATE INDEX idx_decorators_target ON decorators(target_symbol_id);
 CREATE INDEX idx_parameters_symbol ON parameters(symbol_id);
-CREATE INDEX idx_references_from ON references(from_symbol_id);
-CREATE INDEX idx_references_to ON references(to_symbol_id);
+CREATE INDEX idx_refs_from ON refs(from_symbol_id);
+CREATE INDEX idx_refs_to ON refs(to_symbol_id);
 CREATE INDEX idx_dynamic_module ON dynamic_escapes(module_id);
 ```
 
@@ -260,7 +261,7 @@ query: |
           )
     )
     AND NOT EXISTS (
-        SELECT 1 FROM references r
+        SELECT 1 FROM refs r
         WHERE r.from_symbol_id = s.id
           AND r.ref_kind = 'call'
           AND r.to_symbol_id = 'app.auth:require_permission'
@@ -346,7 +347,7 @@ tests:
           line: 3
 ```
 
-Because `references.to_symbol_id` resolves through `reexports` and `imports.alias`, `do_bill(100)` resolves canonically to `app.legacy_billing:charge` — catching what syntactic tools like `ast-grep` miss.
+Because `refs.to_symbol_id` resolves through `reexports` and `imports.alias`, `do_bill(100)` resolves canonically to `app.legacy_billing:charge` — catching what syntactic tools like `ast-grep` miss.
 
 ---
 
