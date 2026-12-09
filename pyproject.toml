@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "pyward"
-version = "0.2.0"
+version = "0.2.1"
 description = "Cross-file semantic and architectural custom rule engine for Python"
 readme = "README.md"
 license = { file = "LICENSE" }

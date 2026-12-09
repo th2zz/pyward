@@ -89,7 +89,7 @@ struct CheckArgs {
     /// Ignore cached file facts and perform a full re-parse and re-link.
     #[arg(long)]
     rebuild: bool,
-    /// Only report violations newly introduced relative to `BASE_REF`.
+    /// Only report violations newly introduced relative to `BASE_REF` (ratchet mode; evaluates current rules against both `BASE_REF` and `HEAD` — run without `--diff` when rule YAML changes).
     #[arg(long, value_name = "BASE_REF")]
     diff: Option<String>,
     /// Output format (default: text).

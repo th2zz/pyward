@@ -11,37 +11,45 @@
 
 ## Installation & Quickstart
 
-Packaged as a compiled Rust binary via [`maturin`](https://www.maturin.rs/) (`bindings = "bin"`, zero Python runtime dependencies, **Python 3.8+** for `uvx`/`pip` wheels, or build from source with Cargo).
+Packaged as a compiled Rust binary via [`maturin`](https://www.maturin.rs/) (`bindings = "bin"`, zero Python runtime dependencies, **Python 3.8+** for `uvx`/`pip` wheels across `manylinux` x86_64/aarch64, Alpine `musllinux_1_2` x86_64/aarch64, macOS arm64, and Windows x64, or build from source with Cargo).
 
 ### Try immediately with `uvx` (zero install)
 ```bash
-uvx --from git+https://github.com/th2zz/pyward@v0.2.0 pyward presets
-uvx --from git+https://github.com/th2zz/pyward@v0.2.0 pyward facts /path/to/your/repo
+uvx --from git+https://github.com/th2zz/pyward@v0.2.1 pyward presets
+uvx --from git+https://github.com/th2zz/pyward@v0.2.1 pyward facts /path/to/your/repo
 ```
 
 ### Install as a CLI tool
 ```bash
-uv tool install git+https://github.com/th2zz/pyward@v0.2.0
+uv tool install git+https://github.com/th2zz/pyward@v0.2.1
 # or with pip:
-pip install git+https://github.com/th2zz/pyward@v0.2.0
+pip install git+https://github.com/th2zz/pyward@v0.2.1
 ```
 
 ### Add to `.pre-commit-config.yaml`
 ```yaml
 repos:
   - repo: https://github.com/th2zz/pyward
-    rev: v0.2.0
+    rev: v0.2.1
     hooks:
       - id: pyward-check
       - id: pyward-test-rules
 ```
 
 ### Add a GitHub Actions PR Gate (`--diff`)
+
+`pyward check . --diff <base_ref>` runs in **ratchet mode**: it evaluates the **current** rule files against both `<base_ref>` and `HEAD`, then reports only violations newly introduced in the PR. This lets teams adopt new rules gradually without failing on legacy violations; **when a PR edits rule YAML (`.pyward/rules/**`), run a full scan (`pyward check .`) instead of `--diff`** so existing violations of the newly added rule are not skipped:
+
 ```yaml
 - name: Run pyward PR guardrails
   run: |
-    uvx --from git+https://github.com/th2zz/pyward@v0.2.0 \
-      pyward check . --diff "origin/${{ github.base_ref }}" --format sarif
+    if git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- '.pyward/rules/' | grep -q .; then
+      uvx --from git+https://github.com/th2zz/pyward@v0.2.1 pyward test-rules
+      uvx --from git+https://github.com/th2zz/pyward@v0.2.1 pyward check . --format sarif
+    else
+      uvx --from git+https://github.com/th2zz/pyward@v0.2.1 \
+        pyward check . --diff "origin/${{ github.base_ref }}" --format sarif
+    fi
 ```
 
 ---
@@ -82,9 +90,9 @@ repos:
 
 ---
 
-## Project Status (`v0.2.0`)
+## Project Status (`v0.2.1`)
 
-**Stage 2 (Rust Core & CLI) Complete (R0–R5):** The core analyzer and CLI are rewritten in Rust (`crates/pyward-core`, `crates/pyward-cli`) using Astral's `ruff_python_parser` (`0.17.6`), `rayon` parallel extraction, and bundled SQLite (`rusqlite`) while preserving 100% Schema v2, 6 Tier 1 YAML rule kinds, Tier 2 SQL `query:`, 5 framework entry-point packs (`fastapi`, `pytest`, `pydantic`, `cli-main`, `pyproject-scripts`), `--diff` PR gating, and JSON/SARIF compatibility (`3.5x–5.7x` faster on cold `facts`, `check --rebuild`, and `test-rules` benchmarks vs. Stage 1). Stage 1 Python source is retired and `crates/` is now the sole source of truth, packaged via `maturin`.
+**Stage 2 (Rust Core & CLI) Complete:** The core analyzer and CLI are rewritten in Rust (`crates/pyward-core`, `crates/pyward-cli`) using Astral's `ruff_python_parser` (`0.17.6`), `rayon` parallel extraction, and bundled SQLite (`rusqlite`) while preserving 100% Schema v2, 6 Tier 1 YAML rule kinds, Tier 2 SQL `query:`, 5 framework entry-point packs (`fastapi`, `pytest`, `pydantic`, `cli-main`, `pyproject-scripts`), `--diff` PR gating, and JSON/SARIF compatibility (`3.5x–5.7x` faster on cold `facts`, `check --rebuild`, and `test-rules` benchmarks vs. Stage 1). Stage 1 Python source is retired and `crates/` is now the sole source of truth, packaged via `maturin` (`manylinux`, Alpine `musllinux_1_2`, macOS, and Windows).
 
 - See [ROADMAP.md](./ROADMAP.md) for the 3-stage plan (Stage 1 complete/retired, Stage 2 Rust complete, Stage 3 OSS).
 - See [docs/adr/](./docs/adr/) and [docs/plans/stage2-rust-core.md](./docs/plans/stage2-rust-core.md) for settled Architecture Decision Records and the Stage 2 Rust architecture blueprint.

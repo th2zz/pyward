@@ -456,7 +456,7 @@ tests:
           confidence: high
 ```
 
-Running `pyward check . --diff origin/main` compares the dead-symbol set against `origin/main` and reports **only symbols that became newly unreachable in the current PR**.
+Running `pyward check . --diff origin/main` evaluates the current rules against both `origin/main` and `HEAD` (ratchet mode) and reports **only violations newly introduced in the current PR** (such as symbols that became newly unreachable). When a PR adds or tightens rules in `.pyward/rules/`, run a full `pyward check .` scan rather than `--diff` so pre-existing violations of the new rule are caught.
 
 ---
 
@@ -468,7 +468,7 @@ When invoked with `--format json`, `pyward` emits a deterministic, agent-consuma
 {
   "schema_version": "1.0",
   "tool": "pyward",
-  "tool_version": "0.2.0",
+  "tool_version": "0.2.1",
   "diff_base": "origin/main",
   "diagnostics": [
     {
