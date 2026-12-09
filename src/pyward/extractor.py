@@ -8,6 +8,7 @@ import json
 from dataclasses import dataclass, field
 
 from pyward.models import (
+    RawCallSite,
     RawDecorator,
     RawDynamicEscape,
     RawImport,
@@ -64,6 +65,57 @@ def _extract_literal_value(node: ast.expr) -> tuple[bool, object]:
             items.append(val)
         return True, items
     return False, None
+
+
+def _contains_string_or_fstring(node: ast.AST) -> bool:
+    if isinstance(node, ast.JoinedStr):
+        return True
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return True
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _contains_string_or_fstring(node.left) or _contains_string_or_fstring(node.right)
+    return False
+
+
+def _classify_arg_expr(node: ast.expr) -> dict[str, object]:
+    if isinstance(node, ast.JoinedStr):
+        return {"kind": "fstring", "expr": ast.unparse(node)}
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        if _contains_string_or_fstring(node):
+            return {"kind": "str_concat", "expr": ast.unparse(node)}
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        if _contains_string_or_fstring(node.left):
+            return {"kind": "str_format", "expr": ast.unparse(node)}
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "format"
+        and _contains_string_or_fstring(node.func.value)
+    ):
+        return {"kind": "str_format", "expr": ast.unparse(node)}
+    if isinstance(node, ast.Starred):
+        return {"kind": "starred", "expr": ast.unparse(node)}
+    ok, val = _extract_literal_value(node)
+    if ok:
+        return {"kind": "literal", "value": val}
+    if isinstance(node, ast.Name):
+        return {"kind": "name", "expr": node.id}
+    if isinstance(node, ast.Call):
+        return {"kind": "call", "expr": ast.unparse(node)}
+    return {"kind": "other", "expr": ast.unparse(node)}
+
+
+def _is_main_guard(test: ast.expr) -> bool:
+    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or len(test.comparators) != 1:
+        return False
+    if not isinstance(test.ops[0], ast.Eq):
+        return False
+    left, right = test.left, test.comparators[0]
+    is_left_name = isinstance(left, ast.Name) and left.id == "__name__"
+    is_right_main = isinstance(right, ast.Constant) and right.value == "__main__"
+    is_right_name = isinstance(right, ast.Name) and right.id == "__name__"
+    is_left_main = isinstance(left, ast.Constant) and left.value == "__main__"
+    return (is_left_name and is_right_main) or (is_right_name and is_left_main)
 
 
 def _summarize_decorator_args(call: ast.Call) -> str:
@@ -316,6 +368,8 @@ class _ScopeFrame:
     kind: str  # 'module' | 'class' | 'function' | 'async_function' | 'method'
     local_vars: set[str] = field(default_factory=set)
     is_method: bool = False
+    is_async: bool = False
+    loop_depth: int = 0
 
 
 class _FactVisitor(ast.NodeVisitor):
@@ -607,6 +661,9 @@ class _FactVisitor(ast.NodeVisitor):
         return visibility == "public" and not _is_dunder(name)
 
     def visit_If(self, node: ast.If) -> None:
+        if self._is_top_level_scope() and _is_main_guard(node.test):
+            self.facts.has_main_guard = True
+
         is_tc, inverted = self._is_type_checking_expr(node.test)
         if not is_tc:
             self.generic_visit(node)
@@ -627,6 +684,35 @@ class _FactVisitor(ast.NodeVisitor):
             for stmt in node.orelse:
                 self.visit(stmt)
             self.type_checking_depth -= 1
+
+    def visit_For(self, node: ast.For) -> None:
+        self.visit(node.target)
+        self.visit(node.iter)
+        self.current_scope.loop_depth += 1
+        for stmt in node.body:
+            self.visit(stmt)
+        for stmt in node.orelse:
+            self.visit(stmt)
+        self.current_scope.loop_depth -= 1
+
+    def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
+        self.visit(node.target)
+        self.visit(node.iter)
+        self.current_scope.loop_depth += 1
+        for stmt in node.body:
+            self.visit(stmt)
+        for stmt in node.orelse:
+            self.visit(stmt)
+        self.current_scope.loop_depth -= 1
+
+    def visit_While(self, node: ast.While) -> None:
+        self.current_scope.loop_depth += 1
+        self.visit(node.test)
+        for stmt in node.body:
+            self.visit(stmt)
+        for stmt in node.orelse:
+            self.visit(stmt)
+        self.current_scope.loop_depth -= 1
 
     def visit_Import(self, node: ast.Import) -> None:
         in_sym = self._enclosing_non_module_symbol_id()
@@ -765,6 +851,7 @@ class _FactVisitor(ast.NodeVisitor):
         qual = f"{parent.qual_prefix}.{node.name}" if parent.qual_prefix else node.name
         vis = _visibility(node.name)
 
+        ret_ann_expr = ast.unparse(node.returns) if node.returns is not None else None
         self.facts.symbols.append(
             RawSymbol(
                 id=sym_id,
@@ -779,6 +866,8 @@ class _FactVisitor(ast.NodeVisitor):
                 end_line=node.end_lineno or node.lineno,
                 end_col=(node.end_col_offset or node.col_offset) + 1,
                 is_top_level=top_level,
+                is_async=is_async,
+                return_annotation_expr=ret_ann_expr,
             )
         )
 
@@ -790,6 +879,8 @@ class _FactVisitor(ast.NodeVisitor):
                 kind=kind,
                 local_vars=set(),
                 is_method=is_method,
+                is_async=is_async,
+                loop_depth=0,
             )
         )
         self._record_decorators(sym_id, node.decorator_list)
@@ -930,17 +1021,21 @@ class _FactVisitor(ast.NodeVisitor):
         dotted = _dotted_name(node.func)
         if dotted is not None:
             root = dotted.split(".", 1)[0]
+            raw_call_expr = dotted
+            is_local_root = self._is_local_var(root)
             self._emit_ref(
                 raw_expr=dotted,
                 ref_kind="call",
                 line=node.lineno,
                 col=node.col_offset + 1,
                 target_expr=dotted,
-                is_local_root=self._is_local_var(root),
+                is_local_root=is_local_root,
             )
         else:
+            raw_call_expr = ast.unparse(node.func)
+            is_local_root = False
             self._emit_ref(
-                raw_expr=ast.unparse(node.func),
+                raw_expr=raw_call_expr,
                 ref_kind="call",
                 line=node.lineno,
                 col=node.col_offset + 1,
@@ -948,6 +1043,28 @@ class _FactVisitor(ast.NodeVisitor):
                 is_local_root=False,
             )
             self.visit(node.func)
+
+        pos_args = [_classify_arg_expr(arg) for arg in node.args]
+        kwargs: dict[str, object] = {}
+        for kw in node.keywords:
+            if kw.arg is not None:
+                kwargs[kw.arg] = _classify_arg_expr(kw.value)
+        self.facts.call_sites.append(
+            RawCallSite(
+                from_module_id=self.module_id,
+                from_symbol_id=self.current_scope.symbol_id,
+                raw_expr=raw_call_expr,
+                arg_count=len(node.args) + len(node.keywords),
+                pos_args_json=json.dumps(pos_args, separators=(",", ":")),
+                kwargs_json=json.dumps(kwargs, separators=(",", ":")),
+                in_loop=self.current_scope.loop_depth > 0,
+                in_async=self.current_scope.is_async,
+                line=node.lineno,
+                col=node.col_offset + 1,
+                target_expr=dotted,
+                is_local_root=is_local_root,
+            )
+        )
 
         for arg in node.args:
             self.visit(arg)

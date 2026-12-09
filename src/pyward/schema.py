@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 ALL_FACT_TABLES: tuple[str, ...] = (
     "modules",
@@ -15,6 +15,7 @@ ALL_FACT_TABLES: tuple[str, ...] = (
     "decorators",
     "parameters",
     "refs",
+    "call_sites",
     "dynamic_escapes",
     "entrypoints",
 )
@@ -22,6 +23,7 @@ ALL_FACT_TABLES: tuple[str, ...] = (
 ALL_TABLES: tuple[str, ...] = (
     "entrypoints",
     "dynamic_escapes",
+    "call_sites",
     "refs",
     "parameters",
     "decorators",
@@ -55,24 +57,27 @@ CREATE TABLE IF NOT EXISTS modules (
     is_package       INTEGER NOT NULL CHECK (is_package IN (0, 1)),
     content_hash     TEXT NOT NULL,
     has_explicit_all INTEGER NOT NULL DEFAULT 0 CHECK (has_explicit_all IN (0, 1)),
-    has_dynamic_all  INTEGER NOT NULL DEFAULT 0 CHECK (has_dynamic_all IN (0, 1))
+    has_dynamic_all  INTEGER NOT NULL DEFAULT 0 CHECK (has_dynamic_all IN (0, 1)),
+    has_main_guard   INTEGER NOT NULL DEFAULT 0 CHECK (has_main_guard IN (0, 1))
 );
 
 -- 2. Named definitions within modules
 CREATE TABLE IF NOT EXISTS symbols (
-    id               TEXT PRIMARY KEY,
-    module_id        TEXT NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
-    parent_symbol_id TEXT REFERENCES symbols(id) ON DELETE CASCADE,
-    name             TEXT NOT NULL,
-    kind             TEXT NOT NULL CHECK (
+    id                     TEXT PRIMARY KEY,
+    module_id              TEXT NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
+    parent_symbol_id       TEXT REFERENCES symbols(id) ON DELETE CASCADE,
+    name                   TEXT NOT NULL,
+    kind                   TEXT NOT NULL CHECK (
         kind IN ('module', 'class', 'function', 'async_function', 'method', 'variable')
     ),
-    visibility       TEXT NOT NULL CHECK (visibility IN ('public', 'internal', 'private')),
-    is_exported      INTEGER NOT NULL DEFAULT 0 CHECK (is_exported IN (0, 1)),
-    line             INTEGER NOT NULL,
-    col              INTEGER NOT NULL,
-    end_line         INTEGER NOT NULL,
-    end_col          INTEGER NOT NULL
+    visibility             TEXT NOT NULL CHECK (visibility IN ('public', 'internal', 'private')),
+    is_exported            INTEGER NOT NULL DEFAULT 0 CHECK (is_exported IN (0, 1)),
+    is_async               INTEGER NOT NULL DEFAULT 0 CHECK (is_async IN (0, 1)),
+    return_annotation_expr TEXT,
+    line                   INTEGER NOT NULL,
+    col                    INTEGER NOT NULL,
+    end_line               INTEGER NOT NULL,
+    end_col                INTEGER NOT NULL
 );
 
 -- 3. Import edges and symbol bindings
@@ -161,7 +166,23 @@ CREATE TABLE IF NOT EXISTS refs (
     col               INTEGER NOT NULL
 );
 
--- 9. Dynamic language features that limit static certainty
+-- 9. Call-site argument & context metadata
+CREATE TABLE IF NOT EXISTS call_sites (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    from_module_id TEXT NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
+    from_symbol_id TEXT NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+    to_symbol_id   TEXT,
+    raw_expr       TEXT NOT NULL,
+    arg_count      INTEGER NOT NULL,
+    pos_args_json  TEXT NOT NULL DEFAULT '[]',
+    kwargs_json    TEXT NOT NULL DEFAULT '{}',
+    in_loop        INTEGER NOT NULL DEFAULT 0 CHECK (in_loop IN (0, 1)),
+    in_async       INTEGER NOT NULL DEFAULT 0 CHECK (in_async IN (0, 1)),
+    line           INTEGER NOT NULL,
+    col            INTEGER NOT NULL
+);
+
+-- 10. Dynamic language features that limit static certainty
 CREATE TABLE IF NOT EXISTS dynamic_escapes (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     module_id   TEXT NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
@@ -192,6 +213,8 @@ CREATE INDEX IF NOT EXISTS idx_decorators_target ON decorators(target_symbol_id)
 CREATE INDEX IF NOT EXISTS idx_parameters_symbol ON parameters(symbol_id);
 CREATE INDEX IF NOT EXISTS idx_refs_from ON refs(from_symbol_id);
 CREATE INDEX IF NOT EXISTS idx_refs_to ON refs(to_symbol_id);
+CREATE INDEX IF NOT EXISTS idx_call_sites_from ON call_sites(from_symbol_id);
+CREATE INDEX IF NOT EXISTS idx_call_sites_to ON call_sites(to_symbol_id);
 CREATE INDEX IF NOT EXISTS idx_dynamic_module ON dynamic_escapes(module_id);
 """
 

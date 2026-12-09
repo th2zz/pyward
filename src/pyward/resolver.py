@@ -11,6 +11,7 @@ from pyward.models import (
     RawImport,
     RawModuleFacts,
     RawSymbol,
+    ResolvedCallSite,
     ResolvedDecorator,
     ResolvedImport,
     ResolvedInherit,
@@ -418,6 +419,7 @@ def resolve_workspace(raw_modules: Sequence[RawModuleFacts]) -> ResolvedWorkspac
     resolved_decorators: list[ResolvedDecorator] = []
     resolved_parameters: list[ResolvedParameter] = []
     resolved_refs: list[ResolvedRef] = []
+    resolved_call_sites: list[ResolvedCallSite] = []
 
     for mod in raw_modules:
         for dec in mod.decorators:
@@ -492,6 +494,29 @@ def resolve_workspace(raw_modules: Sequence[RawModuleFacts]) -> ResolvedWorkspac
                 )
             )
 
+        for cs in mod.call_sites:
+            target_id, _ = _resolve_dotted(
+                mod.module_id,
+                cs.from_symbol_id,
+                cs.target_expr,
+                is_local_root=cs.is_local_root,
+            )
+            resolved_call_sites.append(
+                ResolvedCallSite(
+                    from_module_id=cs.from_module_id,
+                    from_symbol_id=cs.from_symbol_id,
+                    to_symbol_id=target_id,
+                    raw_expr=cs.raw_expr,
+                    arg_count=cs.arg_count,
+                    pos_args_json=cs.pos_args_json,
+                    kwargs_json=cs.kwargs_json,
+                    in_loop=cs.in_loop,
+                    in_async=cs.in_async,
+                    line=cs.line,
+                    col=cs.col,
+                )
+            )
+
     return ResolvedWorkspace(
         modules=list(raw_modules),
         symbols=all_symbols,
@@ -501,5 +526,6 @@ def resolve_workspace(raw_modules: Sequence[RawModuleFacts]) -> ResolvedWorkspac
         decorators=resolved_decorators,
         parameters=resolved_parameters,
         refs=resolved_refs,
+        call_sites=resolved_call_sites,
         dynamic_escapes=all_dynamic_escapes,
     )

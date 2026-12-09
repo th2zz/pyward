@@ -21,6 +21,8 @@ class RawSymbol:
     end_line: int
     end_col: int
     is_top_level: bool = False
+    is_async: bool = False
+    return_annotation_expr: str | None = None
 
 
 @dataclass(slots=True)
@@ -86,6 +88,22 @@ class RawRef:
 
 
 @dataclass(slots=True)
+class RawCallSite:
+    from_module_id: str
+    from_symbol_id: str
+    raw_expr: str
+    arg_count: int
+    pos_args_json: str
+    kwargs_json: str
+    in_loop: bool
+    in_async: bool
+    line: int
+    col: int
+    target_expr: str | None = None
+    is_local_root: bool = False
+
+
+@dataclass(slots=True)
 class RawDynamicEscape:
     module_id: str
     symbol_id: str | None
@@ -103,6 +121,7 @@ class RawModuleFacts:
     content_hash: str
     has_explicit_all: bool
     has_dynamic_all: bool
+    has_main_guard: bool = False
     explicit_all_names: list[str] = field(default_factory=list)
     symbols: list[RawSymbol] = field(default_factory=list)
     imports: list[RawImport] = field(default_factory=list)
@@ -110,6 +129,7 @@ class RawModuleFacts:
     decorators: list[RawDecorator] = field(default_factory=list)
     parameters: list[RawParameter] = field(default_factory=list)
     refs: list[RawRef] = field(default_factory=list)
+    call_sites: list[RawCallSite] = field(default_factory=list)
     dynamic_escapes: list[RawDynamicEscape] = field(default_factory=list)
 
     def to_json(self) -> str:
@@ -127,6 +147,7 @@ class RawModuleFacts:
             content_hash=data["content_hash"],
             has_explicit_all=data["has_explicit_all"],
             has_dynamic_all=data["has_dynamic_all"],
+            has_main_guard=data.get("has_main_guard", False),
             explicit_all_names=list(data.get("explicit_all_names", [])),
             symbols=[RawSymbol(**item) for item in data.get("symbols", [])],
             imports=[RawImport(**item) for item in data.get("imports", [])],
@@ -134,6 +155,7 @@ class RawModuleFacts:
             decorators=[RawDecorator(**item) for item in data.get("decorators", [])],
             parameters=[RawParameter(**item) for item in data.get("parameters", [])],
             refs=[RawRef(**item) for item in data.get("refs", [])],
+            call_sites=[RawCallSite(**item) for item in data.get("call_sites", [])],
             dynamic_escapes=[RawDynamicEscape(**item) for item in data.get("dynamic_escapes", [])],
         )
 
@@ -213,6 +235,21 @@ class ResolvedRef:
 
 
 @dataclass(slots=True)
+class ResolvedCallSite:
+    from_module_id: str
+    from_symbol_id: str
+    to_symbol_id: str | None
+    raw_expr: str
+    arg_count: int
+    pos_args_json: str
+    kwargs_json: str
+    in_loop: bool
+    in_async: bool
+    line: int
+    col: int
+
+
+@dataclass(slots=True)
 class ResolvedWorkspace:
     modules: list[RawModuleFacts]
     symbols: list[RawSymbol]
@@ -222,6 +259,7 @@ class ResolvedWorkspace:
     decorators: list[ResolvedDecorator]
     parameters: list[ResolvedParameter]
     refs: list[ResolvedRef]
+    call_sites: list[ResolvedCallSite]
     dynamic_escapes: list[RawDynamicEscape]
 
 

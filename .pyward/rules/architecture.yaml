@@ -12,6 +12,8 @@ rules:
       - "pyward.extractor"
       - "pyward.resolver"
       - "pyward.store"
+      - "pyward.entrypoints"
+      - "pyward.diffing"
       - "pyward.rules"
       - "pyward.engine"
       - "pyward.rule_tester"

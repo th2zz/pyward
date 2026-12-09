@@ -105,10 +105,11 @@ class FactStore:
                     updated_cache,
                 )
 
-            # Clear derived + 9 fact tables in reverse FK order
+            # Clear derived + 10 fact tables in reverse FK order
             for table in (
                 "entrypoints",
                 "dynamic_escapes",
+                "call_sites",
                 "refs",
                 "parameters",
                 "decorators",
@@ -123,8 +124,9 @@ class FactStore:
             self.conn.executemany(
                 """
                 INSERT INTO modules(
-                    id, file_path, is_package, content_hash, has_explicit_all, has_dynamic_all
-                ) VALUES (?, ?, ?, ?, ?, ?);
+                    id, file_path, is_package, content_hash,
+                    has_explicit_all, has_dynamic_all, has_main_guard
+                ) VALUES (?, ?, ?, ?, ?, ?, ?);
                 """,
                 [
                     (
@@ -134,6 +136,7 @@ class FactStore:
                         m.content_hash,
                         int(m.has_explicit_all),
                         int(m.has_dynamic_all),
+                        int(m.has_main_guard),
                     )
                     for m in workspace.modules
                 ],
@@ -144,8 +147,8 @@ class FactStore:
                 """
                 INSERT INTO symbols(
                     id, module_id, parent_symbol_id, name, kind, visibility,
-                    is_exported, line, col, end_line, end_col
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    is_exported, is_async, return_annotation_expr, line, col, end_line, end_col
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 [
                     (
@@ -156,6 +159,8 @@ class FactStore:
                         s.kind,
                         s.visibility,
                         int(s.is_exported),
+                        int(s.is_async),
+                        s.return_annotation_expr,
                         s.line,
                         s.col,
                         s.end_line,
@@ -294,6 +299,31 @@ class FactStore:
                         r.col,
                     )
                     for r in workspace.refs
+                ],
+            )
+
+            self.conn.executemany(
+                """
+                INSERT INTO call_sites(
+                    from_module_id, from_symbol_id, to_symbol_id, raw_expr,
+                    arg_count, pos_args_json, kwargs_json, in_loop, in_async, line, col
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                [
+                    (
+                        cs.from_module_id,
+                        cs.from_symbol_id,
+                        cs.to_symbol_id,
+                        cs.raw_expr,
+                        cs.arg_count,
+                        cs.pos_args_json,
+                        cs.kwargs_json,
+                        int(cs.in_loop),
+                        int(cs.in_async),
+                        cs.line,
+                        cs.col,
+                    )
+                    for cs in workspace.call_sites
                 ],
             )
 

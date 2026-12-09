@@ -12,7 +12,9 @@ from pathlib import Path
 
 from pyward import __version__
 from pyward.diagnostics import format_json, format_sarif, format_text
+from pyward.diffing import DiffError, filter_diff_diagnostics
 from pyward.engine import evaluate_rules
+from pyward.entrypoints import populate_entrypoints
 from pyward.rule_tester import run_rule_tests
 from pyward.rules import (
     CAPABILITY_BOUNDARIES,
@@ -173,6 +175,8 @@ def _run_facts(args: argparse.Namespace) -> int:
 
     with FactStore(db_path) as store:
         stats = store.index(root, source_roots=source_roots, force=args.rebuild)
+        populate_entrypoints(store, root)
+        stats.table_counts = store.get_table_counts()
 
         if args.sql is not None:
             try:
@@ -223,12 +227,6 @@ def _run_check(args: argparse.Namespace) -> int:
         print(f"error: project path is not a directory: {root}", file=sys.stderr)
         return 2
 
-    if args.diff is not None:
-        print(
-            f"warning: --diff {args.diff} diff-gating is planned for M4; running full check.",
-            file=sys.stderr,
-        )
-
     rule_paths: list[Path]
     if args.rules_paths:
         rule_paths = [
@@ -267,6 +265,19 @@ def _run_check(args: argparse.Namespace) -> int:
             diagnostics = evaluate_rules(store, root, loaded_rules)
         except sqlite3.Error as exc:
             print(f"sql error: {exc}", file=sys.stderr)
+            return 2
+
+    if args.diff is not None:
+        try:
+            diagnostics = filter_diff_diagnostics(
+                root=root,
+                base_ref=args.diff,
+                rules=loaded_rules,
+                current_diags=diagnostics,
+                source_roots=source_roots,
+            )
+        except DiffError as exc:
+            print(f"diff error: {exc}", file=sys.stderr)
             return 2
 
     if args.format == "json":

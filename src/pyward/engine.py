@@ -9,27 +9,12 @@ from pathlib import Path
 from typing import Any
 
 from pyward.diagnostics import Diagnostic, Location, UncertaintyNote, WitnessHop
+from pyward.entrypoints import BUILTIN_PACKS, populate_entrypoints
 from pyward.globmatch import match_any, match_module, match_symbol
 from pyward.rules import RuleSpec
 from pyward.store import FactStore
 
 _CONFIDENCE_RANK = {"low": 1, "medium": 2, "high": 3}
-_FASTAPI_HTTP_ATTRS = frozenset(
-    {
-        "get",
-        "post",
-        "put",
-        "delete",
-        "patch",
-        "options",
-        "head",
-        "websocket",
-        "api_route",
-        "route",
-        "on_event",
-        "middleware",
-    }
-)
 
 
 class _SnippetReader:
@@ -805,6 +790,7 @@ def _eval_require_contract(
 
 def _eval_dead_symbols(
     store: FactStore,
+    root: Path,
     rule: RuleSpec,
 ) -> list[Diagnostic]:
     cfg = rule.config
@@ -815,6 +801,11 @@ def _eval_dead_symbols(
     ignore_public_all: bool = cfg["ignore_public_all_exports"]
     downgrade_dynamic: bool = cfg["downgrade_on_dynamic_escapes"]
     min_conf_rank = _CONFIDENCE_RANK[cfg["min_confidence"]]
+
+    if ep_packs:
+        known_requested = [p for p in ep_packs if p in BUILTIN_PACKS]
+        if known_requested:
+            populate_entrypoints(store, root, packs=known_requested)
 
     _, mod_rows = store.query("SELECT id, file_path, has_explicit_all FROM modules;")
     mod_explicit_all: dict[str, bool] = {str(r[0]): bool(r[2]) for r in mod_rows}
@@ -878,62 +869,27 @@ def _eval_dead_symbols(
     )
 
     roots: set[str] = set()
-    _, ep_rows = store.query("SELECT symbol_id FROM entrypoints;")
-    for (ep_sym,) in ep_rows:
-        roots.add(str(ep_sym))
+    ep_pack_set = set(ep_packs)
+    _, ep_rows = store.query("SELECT symbol_id, pack FROM entrypoints;")
+    for ep_sym, ep_pack in ep_rows:
+        pack_str = str(ep_pack)
+        if not ep_pack_set or pack_str in ep_pack_set or pack_str not in BUILTIN_PACKS:
+            roots.add(str(ep_sym))
 
-    for sid, (mid, _, name, kind, is_exp, _, _, _) in symbols.items():
+    for sid, (mid, _, _name, _kind, is_exp, _, _, _) in symbols.items():
         if ep_cfg["modules"] and match_any(mid, ep_cfg["modules"], match_module):
             roots.add(sid)
         if ep_cfg["symbols"] and match_any(sid, ep_cfg["symbols"], match_symbol):
             roots.add(sid)
         if ep_cfg["decorators"]:
             if any(
-                _decorator_matches(expr, root, attr, res_id, ep_cfg["decorators"])
-                for expr, res_id, root, attr in decs_by_sym.get(sid, [])
+                _decorator_matches(expr, root_name, attr_name, res_id, ep_cfg["decorators"])
+                for expr, res_id, root_name, attr_name in decs_by_sym.get(sid, [])
             ):
                 roots.add(sid)
 
         if ignore_public_all and mod_explicit_all.get(mid, False) and is_exp:
             roots.add(sid)
-
-        # Lightweight built-in pack matching for M3 before M4 full packs
-        if "fastapi" in ep_packs:
-            for _, _, root, attr in decs_by_sym.get(sid, []):
-                if root in {"router", "app"} and attr in _FASTAPI_HTTP_ATTRS:
-                    roots.add(sid)
-        if "pytest" in ep_packs:
-            if kind in {"function", "async_function"} and name.startswith("test_"):
-                roots.add(sid)
-            elif kind == "class" and name.startswith("Test"):
-                roots.add(sid)
-            elif any(
-                (attr == "fixture" or root == "fixture")
-                for _, _, root, attr in decs_by_sym.get(sid, [])
-            ):
-                roots.add(sid)
-        if "pydantic" in ep_packs:
-            if kind == "class" and any(
-                b_expr.endswith("BaseModel") or (b_sym and b_sym.endswith(":BaseModel"))
-                for b_expr, b_sym in bases_by_class.get(sid, [])
-            ):
-                roots.add(sid)
-            elif any(
-                root in {"field_validator", "model_validator", "validator", "root_validator"}
-                or attr in {"field_validator", "model_validator", "validator", "root_validator"}
-                for _, _, root, attr in decs_by_sym.get(sid, [])
-            ):
-                roots.add(sid)
-        if "cli-main" in ep_packs:
-            if any(attr in {"command", "callback"} for _, _, _, attr in decs_by_sym.get(sid, [])):
-                roots.add(sid)
-
-    # Mark Depends(...) callbacks when fastapi pack is enabled
-    if "fastapi" in ep_packs:
-        for sid, _, def_call, def_expr in param_rows:
-            if str(sid) in roots and def_expr and "Depends" in str(def_expr):
-                if def_call is not None:
-                    roots.add(str(def_call))
 
     # Build directed reachability graph
     adj: dict[str, set[str]] = {}
@@ -1107,7 +1063,7 @@ def evaluate_rule(store: FactStore, root: Path, rule: RuleSpec) -> list[Diagnost
     if rule.preset == "require_contract":
         return _eval_require_contract(store, snippets, rule)
     if rule.preset == "dead_symbols":
-        return _eval_dead_symbols(store, rule)
+        return _eval_dead_symbols(store, root, rule)
     raise ValueError(f"Unsupported rule preset: {rule.preset}")
 
 
