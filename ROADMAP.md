@@ -67,6 +67,7 @@
 **Goal:** Make `pyward` effortless to adopt in any Python repo and coding-agent workflow.
 
 - Official `pre-commit` hook repository (`.pre-commit-hooks.yaml`) *(shipped in v0.1.0)*.
+- PyPI package (`pyward-rs`) & Trusted Publishing release pipeline (`uvx --from pyward-rs pyward`, `uv tool install pyward-rs`, cross-platform `maturin` wheels + sdist).
 - Official GitHub Action with PR diff gating (`--diff`) and SARIF upload for GitHub Code Scanning.
 - Curated starter rule packs (layered architecture, clean FastAPI/Django boundaries, forbidden legacy migrations, PR dead-code gate).
 - Coding-agent skill and prompt templates for turning plain-English team conventions into reviewed `pyward` rules and `test-rules` fixtures.

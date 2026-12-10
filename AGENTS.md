@@ -39,7 +39,8 @@ Pipeline order (`discovery` -> `extractor` -> `resolver` -> `store` -> `entrypoi
 - `crates/pyward-cli/` — Rust CLI binary crate (`pyward`)
 - `examples/rules/` — Example rule suites and `pass`/`fail` fixture suites
 - `docs/` — Persisted design docs, milestone plans, and ADRs
-- `pyproject.toml` — `maturin` (`bindings = "bin"`) packaging configuration for `uvx` / `pip` / `.pre-commit-hooks.yaml`
+- `pyproject.toml` — `maturin` (`bindings = "bin"`, `dynamic = ["version"]` from `Cargo.toml`) packaging configuration for PyPI (`pyward-rs`) / `uvx` / `pip` / `.pre-commit-hooks.yaml`
+- `scripts/bump_version.py` — Version-bump helper updating `Cargo.toml`, `README.md`, docs, `CHANGELOG.md`, and `Cargo.lock`
 - `ROADMAP.md` — High-level 3-stage project roadmap
 
 ## Rust Engineering Standards (Google Rust Style Guide)
@@ -76,6 +77,10 @@ cargo run --release --bin pyward -- test-rules examples/rules
 
 # Build and smoke-test the maturin Python wheel
 uv build
-uvx --from dist/pyward-*.whl pyward --version
-uvx --from dist/pyward-*.whl pyward test-rules examples/rules
+uvx --from twine twine check --strict dist/*
+uvx --from dist/pyward_rs-*.whl pyward --version
+uvx --from dist/pyward_rs-*.whl pyward test-rules examples/rules
+
+# Bump release version (dry-run preview)
+python3 scripts/bump_version.py --patch --dry-run
 ```

@@ -73,7 +73,10 @@ jobs:
       - name: Build wheel and sdist
         run: uv build
 
+      - name: Validate distributions with twine
+        run: uvx --from twine twine check --strict dist/*
+
       - name: Smoke-test built wheel via uvx
         run: |
-          uvx --from dist/pyward-*.whl pyward --version
-          uvx --from dist/pyward-*.whl pyward test-rules examples/rules
+          uvx --from dist/pyward_rs-*.whl pyward --version
+          uvx --from dist/pyward_rs-*.whl pyward test-rules examples/rules

@@ -5,6 +5,17 @@ All notable changes to `pyward` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-10
+
+### Added
+- **PyPI Package Distribution (`pyward-rs`):** Published `pyward-rs` (installing the `pyward` CLI) via OIDC Trusted Publishing (`environment: pypi`) in [`.github/workflows/release.yml`](.github/workflows/release.yml), with optional `workflow_dispatch` TestPyPI publishing and `twine check --strict` validation in CI and Release.
+- **Intel macOS Release Wheel:** Added `x86_64-apple-darwin` to the release wheel build matrix.
+- **Version-Bump Helper ([`scripts/bump_version.py`](scripts/bump_version.py)):** Automates version bumps across `Cargo.toml`, `Cargo.lock`, `README.md`, docs, and `CHANGELOG.md`.
+
+### Changed
+- **Single-Source-of-Truth & PEP 639 Packaging ([`pyproject.toml`](pyproject.toml)):** Switched `pyproject.toml` to `dynamic = ["version"]` (derived from `Cargo.toml` via `maturin>=1.8,<2.0`) and PEP 639 license metadata (`license = "MIT"`, `license-files = ["LICENSE"]`).
+- **PyPI-First `uv`/`uvx`/`pip` Docs ([`README.md`](README.md)):** Updated quickstart, install/upgrade commands, pre-commit hook examples, and GitHub Actions PR gate snippets to use `pyward-rs` from PyPI with absolute GitHub links.
+
 ## [0.2.1] - 2026-12-09
 
 ### Added

@@ -1,7 +1,8 @@
 # pyward
 
 [![CI](https://github.com/th2zz/pyward/actions/workflows/ci.yml/badge.svg)](https://github.com/th2zz/pyward/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![PyPI](https://img.shields.io/pypi/v/pyward-rs.svg)](https://pypi.org/project/pyward-rs/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/th2zz/pyward/blob/main/LICENSE)
 
 **Cross-file semantic, architectural, and call-contract guardrails for Python — built for humans and software-factory coding agents.**
 
@@ -11,26 +12,52 @@
 
 ## Installation & Quickstart
 
-Packaged as a compiled Rust binary via [`maturin`](https://www.maturin.rs/) (`bindings = "bin"`, zero Python runtime dependencies, **Python 3.8+** for `uvx`/`pip` wheels across `manylinux` x86_64/aarch64, Alpine `musllinux_1_2` x86_64/aarch64, macOS arm64, and Windows x64, or build from source with Cargo).
+Packaged as [`pyward-rs`](https://pypi.org/project/pyward-rs/) on PyPI (installing the `pyward` CLI binary) via [`maturin`](https://www.maturin.rs/) (`bindings = "bin"`, zero Python runtime dependencies, **Python 3.8+** prebuilt wheels across `manylinux` x86_64/aarch64, Alpine `musllinux_1_2` x86_64/aarch64, macOS arm64/x86_64, and Windows x64, or build from source with Cargo).
 
 ### Try immediately with `uvx` (zero install)
 ```bash
-uvx --from git+https://github.com/th2zz/pyward@v0.2.1 pyward presets
-uvx --from git+https://github.com/th2zz/pyward@v0.2.1 pyward facts /path/to/your/repo
+uvx --from pyward-rs pyward presets
+uvx --from pyward-rs pyward facts /path/to/your/repo
+
+# Pin a specific version or force-refresh to the latest release:
+uvx --from pyward-rs==0.2.2 pyward check .
+uvx --from pyward-rs@latest pyward check .
 ```
 
-### Install as a CLI tool
+### Install & upgrade with `uv` or `pip`
 ```bash
-uv tool install git+https://github.com/th2zz/pyward@v0.2.1
-# or with pip:
-pip install git+https://github.com/th2zz/pyward@v0.2.1
+# Global CLI tool (installs the `pyward` command)
+uv tool install pyward-rs
+uv tool upgrade pyward-rs
+
+# Or as a project dev dependency (easy bumps via uv.lock)
+uv add --dev pyward-rs
+uv lock --upgrade-package pyward-rs
+
+# Or with pip
+pip install -U pyward-rs
 ```
 
 ### Add to `.pre-commit-config.yaml`
+
+Use a fast local `uvx` hook (no Rust toolchain required; uses prebuilt PyPI wheels):
+```yaml
+repos:
+  - repo: local
+    hooks:
+      - id: pyward-check
+        name: pyward architectural & semantic check
+        entry: uvx --from pyward-rs pyward check .
+        language: system
+        pass_filenames: false
+        files: (\.pyi?$|(?:^|/)\.pyward/rules/.*\.ya?ml$)
+```
+
+Or pin the upstream hook repository:
 ```yaml
 repos:
   - repo: https://github.com/th2zz/pyward
-    rev: v0.2.1
+    rev: v0.2.2
     hooks:
       - id: pyward-check
       - id: pyward-test-rules
@@ -44,11 +71,10 @@ repos:
 - name: Run pyward PR guardrails
   run: |
     if git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- '.pyward/rules/' | grep -q .; then
-      uvx --from git+https://github.com/th2zz/pyward@v0.2.1 pyward test-rules
-      uvx --from git+https://github.com/th2zz/pyward@v0.2.1 pyward check . --format sarif
+      uvx --from pyward-rs pyward test-rules
+      uvx --from pyward-rs pyward check . --format sarif
     else
-      uvx --from git+https://github.com/th2zz/pyward@v0.2.1 \
-        pyward check . --diff "origin/${{ github.base_ref }}" --format sarif
+      uvx --from pyward-rs pyward check . --diff "origin/${{ github.base_ref }}" --format sarif
     fi
 ```
 
@@ -67,7 +93,7 @@ repos:
 
 - **`ast-grep`** sees syntax (`foo.bar()`), not resolved symbols across files, aliases (`from httpx import get as http_get`), `__init__.py` re-exports, class inheritance, or transitive import paths.
 - **`import-linter` / `tach`** check module import edges, not symbol-level library exemptions (`httpx:*Error`), `os.environ` / `BaseSettings` centralization, call-argument contracts (`timeout=`), or PR-diff dead code.
-- **CodeQL / Datalog engines** also model code relationally, but require heavy CI infrastructure and custom query languages (`QL`/Datalog); `pyward` pairs 6 lightweight YAML rule kinds with standard read-only SQLite SQL over a single 10-table fact graph so both engineers and coding agents can write and test rules in pre-commit (see [ADR 0001](./docs/adr/0001-declarative-six-kind-rule-model-and-sql-escape-hatch.md)).
+- **CodeQL / Datalog engines** also model code relationally, but require heavy CI infrastructure and custom query languages (`QL`/Datalog); `pyward` pairs 6 lightweight YAML rule kinds with standard read-only SQLite SQL over a single 10-table fact graph so both engineers and coding agents can write and test rules in pre-commit (see [ADR 0001](https://github.com/th2zz/pyward/blob/main/docs/adr/0001-declarative-six-kind-rule-model-and-sql-escape-hatch.md)).
 - **Ruff** has no user-defined custom rule plugin API and runs per-file by design.
 
 ---
@@ -90,12 +116,12 @@ repos:
 
 ---
 
-## Project Status (`v0.2.1`)
+## Project Status (`v0.2.2`)
 
-**Stage 2 (Rust Core & CLI) Complete:** The core analyzer and CLI are rewritten in Rust (`crates/pyward-core`, `crates/pyward-cli`) using Astral's `ruff_python_parser` (`0.17.6`), `rayon` parallel extraction, and bundled SQLite (`rusqlite`) while preserving 100% Schema v2, 6 Tier 1 YAML rule kinds, Tier 2 SQL `query:`, 5 framework entry-point packs (`fastapi`, `pytest`, `pydantic`, `cli-main`, `pyproject-scripts`), `--diff` PR gating, and JSON/SARIF compatibility (`3.5x–5.7x` faster on cold `facts`, `check --rebuild`, and `test-rules` benchmarks vs. Stage 1). Stage 1 Python source is retired and `crates/` is now the sole source of truth, packaged via `maturin` (`manylinux`, Alpine `musllinux_1_2`, macOS, and Windows).
+**Stage 2 (Rust Core & CLI) Complete:** The core analyzer and CLI are rewritten in Rust (`crates/pyward-core`, `crates/pyward-cli`) using Astral's `ruff_python_parser` (`0.17.6`), `rayon` parallel extraction, and bundled SQLite (`rusqlite`) while preserving 100% Schema v2, 6 Tier 1 YAML rule kinds, Tier 2 SQL `query:`, 5 framework entry-point packs (`fastapi`, `pytest`, `pydantic`, `cli-main`, `pyproject-scripts`), `--diff` PR gating, and JSON/SARIF compatibility (`3.5x–5.7x` faster on cold `facts`, `check --rebuild`, and `test-rules` benchmarks vs. Stage 1). Stage 1 Python source is retired and `crates/` is now the sole source of truth, packaged via `maturin` (`manylinux`, Alpine `musllinux_1_2`, macOS `arm64`/`x86_64`, and Windows `x64`).
 
-- See [ROADMAP.md](./ROADMAP.md) for the 3-stage plan (Stage 1 complete/retired, Stage 2 Rust complete, Stage 3 OSS).
-- See [docs/adr/](./docs/adr/) and [docs/plans/stage2-rust-core.md](./docs/plans/stage2-rust-core.md) for settled Architecture Decision Records and the Stage 2 Rust architecture blueprint.
-- See [docs/rule-capabilities.md](./docs/rule-capabilities.md) for the full 6-kind YAML reference and capability boundaries.
-- See [docs/design-facts-and-rules.md](./docs/design-facts-and-rules.md) for the SQLite fact schema and structured diagnostic JSON schema.
-- See [examples/rules/web_architecture.yaml](./examples/rules/web_architecture.yaml) and [examples/rules/agent_guardrails.yaml](./examples/rules/agent_guardrails.yaml) for real-world rule suites.
+- See [ROADMAP.md](https://github.com/th2zz/pyward/blob/main/ROADMAP.md) for the 3-stage plan (Stage 1 complete/retired, Stage 2 Rust complete, Stage 3 OSS).
+- See [docs/adr/](https://github.com/th2zz/pyward/tree/main/docs/adr) and [docs/plans/stage2-rust-core.md](https://github.com/th2zz/pyward/blob/main/docs/plans/stage2-rust-core.md) for settled Architecture Decision Records and the Stage 2 Rust architecture blueprint.
+- See [docs/rule-capabilities.md](https://github.com/th2zz/pyward/blob/main/docs/rule-capabilities.md) for the full 6-kind YAML reference and capability boundaries.
+- See [docs/design-facts-and-rules.md](https://github.com/th2zz/pyward/blob/main/docs/design-facts-and-rules.md) for the SQLite fact schema and structured diagnostic JSON schema.
+- See [examples/rules/web_architecture.yaml](https://github.com/th2zz/pyward/blob/main/examples/rules/web_architecture.yaml) and [examples/rules/agent_guardrails.yaml](https://github.com/th2zz/pyward/blob/main/examples/rules/agent_guardrails.yaml) for real-world rule suites.
