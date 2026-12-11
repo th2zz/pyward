@@ -7,7 +7,7 @@
 
 **Customizable cross-file guardrails for Python — turn code-review comments and architecture conventions into deterministic CI checks.**
 
-Built as a verification layer for both human PRs and AI coding agents, `pyward` lets teams encode repo-specific rules in YAML alongside BDD-style `pass`/`fail` behavioral fixtures (`pyward test-rules`), verify them deterministically across files and imports, and enforce them in local agent loops, pre-commit, and CI (`pyward check --diff`)—with inline `# pyward: ignore[...]` bypasses disabled by default. On PyPI, **`pyward-rs`** is the package name and **`pyward`** is the CLI command it installs.
+Built as a verification layer for both human PRs and AI coding agents, `pyward` lets teams encode repo-specific rules in YAML alongside BDD-style `pass`/`fail` behavioral fixtures (`pyward test-rules`), verify them deterministically across files and imports, and enforce them in local agent loops, pre-commit, and CI (`pyward check --diff`)—with inline `# pyward: ignore[...]` bypasses disabled by default.
 
 ---
 
