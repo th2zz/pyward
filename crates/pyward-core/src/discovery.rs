@@ -63,7 +63,7 @@ pub fn load_project_config(root: &Path) -> ProjectConfig {
     let Ok(text) = fs::read_to_string(pyproject) else {
         return ProjectConfig::default();
     };
-    let Ok(toml::Value::Table(doc)) = text.parse::<toml::Value>() else {
+    let Ok(doc) = text.parse::<toml::Table>() else {
         return ProjectConfig::default();
     };
     let Some(toml::Value::Table(tool)) = doc.get("tool") else {

@@ -450,11 +450,7 @@ impl FactStore {
         let _guard = QueryOnlyGuard(&self.conn);
 
         let mut stmt = self.conn.prepare(sql)?;
-        let columns: Vec<String> = stmt
-            .column_names()
-            .into_iter()
-            .map(ToOwned::to_owned)
-            .collect();
+        let columns: Vec<String> = stmt.column_names().map(ToOwned::to_owned).collect();
         let col_count = columns.len();
         let mut rows_iter = stmt.query([])?;
         let mut rows_out = Vec::new();

@@ -548,6 +548,23 @@ fn nested_pyproject_auto_discovery_and_exclude_filtering() {
         "unexpected hint when auto-discovery succeeded: {}",
         String::from_utf8_lossy(&facts_out.stderr)
     );
+
+    // Also verify `[tool.pyward]` in root pyproject.toml controls `source_roots` and `exclude`.
+    fs::write(
+        root.join("pyproject.toml"),
+        "[tool.pyward]\nsource_roots = [\"backend\"]\nexclude = [\"backend/tests/**\"]\n",
+    )
+    .unwrap();
+    let cfg_out = Command::new(pyward_bin())
+        .arg("facts")
+        .arg(root)
+        .args(["--db", ":memory:", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(cfg_out.status.code(), Some(0));
+    let cfg_json: Value = serde_json::from_slice(&cfg_out.stdout).unwrap();
+    assert_eq!(cfg_json["total_files"], 3);
+    assert_eq!(cfg_json["table_counts"]["imports"], 1);
 }
 
 #[test]

@@ -372,7 +372,7 @@ pub fn detect_entrypoints(
         let pyproject_path = root.join("pyproject.toml");
         if pyproject_path.is_file()
             && let Ok(text) = fs::read_to_string(&pyproject_path)
-            && let Ok(toml::Value::Table(doc)) = text.parse::<toml::Value>()
+            && let Ok(doc) = text.parse::<toml::Table>()
             && let Some(toml::Value::Table(project)) = doc.get("project")
         {
             let mut sections: Vec<(String, Option<&toml::Value>)> = vec![

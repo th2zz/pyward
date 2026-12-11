@@ -36,16 +36,16 @@ ruff_python_codegen = { git = "https://github.com/astral-sh/ruff.git", tag = "0.
 ruff_python_parser = { git = "https://github.com/astral-sh/ruff.git", tag = "0.17.6" }
 ruff_source_file = { git = "https://github.com/astral-sh/ruff.git", tag = "0.17.6" }
 ruff_text_size = { git = "https://github.com/astral-sh/ruff.git", tag = "0.17.6" }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 rayon = "1"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
-sha2 = "0.10"
+sha2 = "0.11"
 tar = { version = "0.4", default-features = false }
 thiserror = "2"
-toml = { version = "0.8", default-features = false, features = ["parse"] }
+toml = { version = "1.2", default-features = false, features = ["parse", "serde"] }
 clap = { version = "4", features = ["derive"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 proptest = "1"
