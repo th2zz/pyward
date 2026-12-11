@@ -1,6 +1,6 @@
 # How It Works
 
-`pyward` is a two-pass static analyzer written in Rust (`crates/pyward-core`, `crates/pyward-cli`): extract syntactic and lexical facts per file in parallel, link symbols across the workspace into one shared relational model, and evaluate either fast in-memory YAML rules or read-only SQLite queries over those same facts.
+`pyward` is a two-pass static analyzer written in Rust (`crates/pyward-core`, `crates/pyward-cli`): extract syntactic and lexical facts per file in parallel, link symbols across the workspace into one shared relational model, and evaluate either fast in-memory YAML rules or read-only SQLite queries over those same facts. By keeping analysis deterministic, plugin-free, and explicit about what is `resolved` vs. `dynamic`, it serves cleanly as an automated verification gate for both human PRs and coding-agent workflows.
 
 ---
 

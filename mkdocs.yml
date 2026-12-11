@@ -1,5 +1,5 @@
 site_name: pyward
-site_description: Turn recurring Python code-review comments into CI checks.
+site_description: Customizable cross-file Python guardrails — turn code-review comments and architecture conventions into deterministic CI checks for humans and coding agents.
 site_url: https://th2zz.github.io/pyward/
 repo_name: th2zz/pyward
 repo_url: https://github.com/th2zz/pyward

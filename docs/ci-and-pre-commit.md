@@ -1,6 +1,6 @@
 # CI and Pre-Commit
 
-Enforce your team's rules in pull requests without breaking on pre-existing technical debt.
+Enforce deterministic guardrails across human pull requests, pre-commit hooks, and coding-agent loops without breaking on pre-existing technical debt.
 
 ---
 
@@ -197,3 +197,14 @@ Run `pyward` locally before commits using either a `uvx` local hook (no Rust too
           - id: pyward-check
           - id: pyward-test-rules
     ```
+
+---
+
+## 5. Verification engineering & coding-agent loops
+
+In a software-factory workflow, prose instructions (`AGENTS.md`, `CLAUDE.md`, PR templates) are advisory—coding agents still import libraries through shortcuts, forget timeouts, or duplicate checks when under context pressure. `pyward` turns those conventions into deterministic verification checks:
+
+1. **Discover capabilities programmatically:** Run `pyward presets --json` so the agent sees the exact 6 YAML rule kinds, parameters, and static capability boundaries before authoring a policy.
+2. **Author BDD-style behavioral specs:** Express each requirement alongside `tests.pass` and `tests.fail` scenarios (or companion `*_test.yaml` files) and verify them with `pyward test-rules --json` before scanning code.
+3. **Verify edits with structured feedback:** Run `pyward check . --format json` (or `--diff origin/main --format json`) in the agent's verification loop. Each failure includes `primary_location`, ordered `witness_path` hops, confidence/uncertainty metadata, and `suggested_fix`.
+4. **Prevent agent self-silencing:** Inline suppressions (`# pyward: ignore[rule-id] -- <reason>`) are **blocked by default** (`allow_inline_ignore: false`). An agent cannot bypass a guardrail unless a maintainer explicitly sets `allow_inline_ignore: true` on that rule and requires a written `-- <reason>`.

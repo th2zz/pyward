@@ -1,6 +1,6 @@
 # Quickstart
 
-Follow this two-minute walkthrough from a clean checkout, then add your first rule to an existing Python service.
+Follow this two-minute walkthrough from a clean checkout, then turn your own architectural conventions and behavioral specs into verifiable `.pyward/rules/` checks.
 
 !!! info "Package name vs. CLI command"
     On PyPI, the package is **`pyward-rs`**; the executable it installs is **`pyward`**.
@@ -113,16 +113,20 @@ Choose any Python workflow; `pyward-rs` ships prebuilt Rust binaries with zero P
 
 ---
 
-## 3. Add rules to your own Python repository
+## 3. Add verifiable rules to your own Python repository
 
 `pyward check .` expects rules in `.pyward/rules/` (or an explicit `--rules <PATH>` flag). Running `pyward check .` in a directory without `.pyward/rules/` exits with status `2`.
 
-1. Create `.pyward/rules/` at your repository root and add a YAML rule with inline `tests:`.
-2. Verify the rule fixtures locally:
+1. Inspect supported rule kinds and static boundaries (machine-readable for humans or coding agents):
+   ```bash
+   pyward presets --json
+   ```
+2. Create `.pyward/rules/` at your repository root and write a YAML rule paired with BDD-style `pass`/`fail` behavioral fixtures (`tests:` or a companion `*_test.yaml`).
+3. Verify the rule spec itself before running it against your repo:
    ```bash
    pyward test-rules
    ```
-3. Run your first scan (or check which modules/imports resolved with `pyward facts .`):
+4. Run your check against the codebase (or pass `--format json` in an agent verification loop, or inspect indexed facts with `pyward facts .`):
    ```bash
    pyward check .
    ```

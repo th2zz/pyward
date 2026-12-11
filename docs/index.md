@@ -1,17 +1,17 @@
 # pyward
 
-**Turn recurring Python code-review comments into CI checks.**
+**Customizable cross-file guardrails for Python — turn code-review comments and architecture conventions into deterministic CI checks.**
 
-Write a rule in YAML, verify it against pass/fail fixtures, and block newly introduced violations in pull requests—even when calls cross `__init__.py` re-exports, local aliases, or module boundaries. On PyPI, **`pyward-rs`** is the package name and **`pyward`** is the CLI command.
+Write rules in YAML alongside BDD-style `pass`/`fail` behavioral fixtures (`pyward test-rules`), verify them deterministically across `__init__.py` re-exports, aliases, and module boundaries, and enforce them across local coding-agent loops, pre-commit, and CI (`pyward check --diff`)—with inline bypasses disabled by default. On PyPI, **`pyward-rs`** is the package name and **`pyward`** is the CLI command.
 
 [Try the example](quickstart.md){ .md-button .md-button--primary }
 [View on GitHub](https://github.com/th2zz/pyward){ .md-button }
 
 ---
 
-## One review comment, caught through re-exports and aliases
+## One guardrail in action, through re-exports and aliases
 
-Say your team keeps commenting *"Pass an explicit `timeout=` on HTTPX calls"* on PRs. An author imports `fetch_json` from a helper package that re-exports `httpx.get`:
+Prose conventions in `AGENTS.md` or review comments like *"Pass an explicit `timeout=` on HTTPX calls"* are easy for both humans and coding agents to overlook when calls pass through helper modules. Here, `app/orders.py` imports `fetch_json` from a package that re-exports `httpx.get`:
 
 === "Python code (`app/`)"
 
@@ -94,7 +94,19 @@ error[httpx-require-timeout] (confidence=high): Pass an explicit team timeout= o
 Found 1 violation(s).
 ```
 
-Adding `timeout=5.0` fixes the violation (`pyward: 0 violations found.`). Next, add `pyward check . --diff origin/main` in CI so legacy code stays quiet while new PRs are blocked.
+Adding `timeout=5.0` fixes the violation (`pyward: 0 violations found.`). Add `pyward check . --diff origin/main` in CI so legacy code stays quiet while new human or agent PRs are gated automatically.
+
+---
+
+## Beyond one rule: what `pyward` enforces
+
+`pyward` gives teams and coding-agent workflows a single deterministic verification engine across six rule kinds plus read-only SQLite SQL:
+
+- **Layer & dependency boundaries:** Block transitive import paths (`forbid_import_path`) with exact witness hops, and confine SDKs like `sqlalchemy` or `httpx` to approved layers (`restrict_import` with `allow_symbols`).
+- **Call & runtime safety contracts:** Require keywords (`timeout=`), forbid `shell=True`, ban f-string/concatenated SQL, block sync I/O inside `async` or loops (`call_contract`), and forbid direct `os.getenv`/`os.environ`/`BaseSettings` access outside config (`forbid_usage`).
+- **Behavioral & structural invariants:** Enforce auth dependencies on mutating FastAPI routes, require `@dataclass(kw_only=True)`, and enforce typed signatures or line budgets (`require_contract`).
+- **Entry-point-aware dead code:** Catch orphaned symbols introduced by refactors on PR diffs while factoring in FastAPI/pytest/Pydantic/CLI roots and `dynamic_escapes` confidence (`dead_symbols`).
+- **Anti-cheating & agent feedback:** Inline `# pyward: ignore[...]` comments are rejected by default (`allow_inline_ignore: false`), and diagnostics emit structured JSON (`--format json`) and SARIF 2.1.0 (`--format sarif`) for CI and coding agents.
 
 ---
 
@@ -113,6 +125,6 @@ Adding `timeout=5.0` fixes the violation (`pyward: 0 violations found.`). Next, 
 
 - **[Quickstart](quickstart.md)** — Run the example, install `pyward-rs`, and add `.pyward/rules/` to your own repo.
 - **[Rules and examples](rule-capabilities.md)** — Reference for all 6 YAML rule kinds, inline suppression controls, `*_test.yaml`, and Tier 2 SQL `query:`.
-- **[CI and pre-commit](ci-and-pre-commit.md)** — Adopt rules gradually with `--diff`, configure GitHub Actions, and add pre-commit hooks.
+- **[CI and pre-commit](ci-and-pre-commit.md)** — Adopt rules gradually with `--diff`, configure GitHub Actions, pre-commit hooks, and agent verification loops.
 - **[CLI reference](cli-reference.md)** — Commands, flags, `pyproject.toml` config, and exit codes.
 - **[How it works](how-it-works.md)** — Architecture pipeline, shared fact model, tested resolution limits, and reproducible benchmarks.
