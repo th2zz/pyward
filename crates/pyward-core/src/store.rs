@@ -9,7 +9,7 @@ use rusqlite::{Connection, Transaction, params};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::discovery::{DiscoveredModule, discover_modules};
+use crate::discovery::{DiscoveredModule, discover_modules_with_excludes};
 use crate::error::PywardError;
 use crate::extractor::extract_file_facts;
 use crate::models::{EntrypointMap, IndexStats, RawModuleFacts, RawSymbol, ResolvedWorkspace};
@@ -17,11 +17,12 @@ use crate::resolver::resolve_workspace;
 use crate::schema::{ALL_FACT_TABLES, FACT_INDEX_NAMES, FACT_INDEXES_SQL, init_db};
 
 /// Configuration controlling indexing persistence and statistics behavior.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IndexOptions {
     pub force: bool,
     pub materialize_sqlite: bool,
     pub compute_stats: bool,
+    pub excludes: Vec<String>,
 }
 
 impl IndexOptions {
@@ -31,6 +32,7 @@ impl IndexOptions {
             force,
             materialize_sqlite: true,
             compute_stats: true,
+            excludes: Vec::new(),
         }
     }
 
@@ -40,7 +42,15 @@ impl IndexOptions {
             force,
             materialize_sqlite: false,
             compute_stats: false,
+            excludes: Vec::new(),
         }
+    }
+
+    /// Attach additional discovery exclude glob patterns.
+    #[must_use]
+    pub fn with_excludes(mut self, excludes: Vec<String>) -> Self {
+        self.excludes = excludes;
+        self
     }
 }
 
@@ -155,8 +165,10 @@ fn sqlite_value_to_json(val: ValueRef<'_>) -> Value {
     }
 }
 
-type ExtractedMiss = Result<Option<(RawModuleFacts, Vec<u8>)>, String>;
+type ExtractedMiss =
+    Result<Option<(RawModuleFacts, Vec<u8>)>, (String, String, String, bool, String)>;
 type CacheWriteRow = (String, String, String, i64, Vec<u8>);
+type ParseErrorWriteRow = (String, String, String, i64, String);
 
 struct CachedFileMeta {
     content_hash: String,
@@ -164,10 +176,20 @@ struct CachedFileMeta {
     is_package: bool,
 }
 
+struct CachedParseErrorMeta {
+    content_hash: String,
+    module_id: String,
+    is_package: bool,
+    error_msg: String,
+}
+
 enum ScannedFile {
     CacheHit {
         module: DiscoveredModule,
         content_hash: String,
+    },
+    CachedParseError {
+        message: String,
     },
     CacheMiss {
         module: DiscoveredModule,
@@ -176,8 +198,12 @@ enum ScannedFile {
     },
     Error {
         file_path: String,
+        content_hash: Option<String>,
+        module_id: String,
+        is_package: bool,
         message: String,
         was_cached: bool,
+        was_cached_error: bool,
     },
 }
 
@@ -453,6 +479,10 @@ impl FactStore {
     }
 
     /// Incrementally extract and cross-link workspace facts with configurable persistence.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "Preserves existing public pass-by-value IndexOptions API"
+    )]
     pub fn index_with_options(
         &mut self,
         root: &Path,
@@ -460,12 +490,14 @@ impl FactStore {
         opts: IndexOptions,
     ) -> Result<IndexStats, PywardError> {
         let started = Instant::now();
-        let discovered = discover_modules(root, source_roots)?;
+        let discovered = discover_modules_with_excludes(root, source_roots, &opts.excludes)?;
 
         let mut cached_meta: HashMap<String, CachedFileMeta> = HashMap::new();
+        let mut cached_error_meta: HashMap<String, CachedParseErrorMeta> = HashMap::new();
         if opts.force {
             let tx = self.conn.transaction()?;
             tx.execute("DELETE FROM file_cache;", [])?;
+            tx.execute("DELETE FROM parse_error_cache;", [])?;
             tx.execute("DELETE FROM workspace_cache;", [])?;
             tx.execute("DELETE FROM meta WHERE key = 'sqlite_workspace_fp';", [])?;
             tx.commit()?;
@@ -488,11 +520,37 @@ impl FactStore {
                     },
                 );
             }
+
+            let mut err_stmt = self.conn.prepare(
+                "SELECT file_path, content_hash, module_id, is_package, error_msg FROM parse_error_cache;",
+            )?;
+            let mut err_rows = err_stmt.query([])?;
+            while let Some(row) = err_rows.next()? {
+                let file_path: String = row.get(0)?;
+                let content_hash: String = row.get(1)?;
+                let module_id: String = row.get(2)?;
+                let is_pkg_int: i64 = row.get(3)?;
+                let error_msg: String = row.get(4)?;
+                cached_error_meta.insert(
+                    file_path,
+                    CachedParseErrorMeta {
+                        content_hash,
+                        module_id,
+                        is_package: is_pkg_int != 0,
+                        error_msg,
+                    },
+                );
+            }
         }
 
         let discovered_paths: BTreeSet<&str> =
             discovered.iter().map(|m| m.file_path.as_str()).collect();
         let mut deleted_paths: Vec<String> = cached_meta
+            .keys()
+            .filter(|path| !discovered_paths.contains(path.as_str()))
+            .cloned()
+            .collect();
+        let mut deleted_error_paths: Vec<String> = cached_error_meta
             .keys()
             .filter(|path| !discovered_paths.contains(path.as_str()))
             .cloned()
@@ -506,8 +564,12 @@ impl FactStore {
                     Err(exc) => {
                         return ScannedFile::Error {
                             file_path: mod_info.file_path.clone(),
+                            content_hash: None,
+                            module_id: mod_info.module_id.clone(),
+                            is_package: mod_info.is_package,
                             message: format!("{}: {exc}", mod_info.file_path),
                             was_cached: cached_meta.contains_key(&mod_info.file_path),
+                            was_cached_error: cached_error_meta.contains_key(&mod_info.file_path),
                         };
                     }
                 };
@@ -522,6 +584,15 @@ impl FactStore {
                         content_hash,
                     };
                 }
+                if let Some(err_meta) = cached_error_meta.get(&mod_info.file_path)
+                    && err_meta.content_hash == content_hash
+                    && err_meta.module_id == mod_info.module_id
+                    && err_meta.is_package == mod_info.is_package
+                {
+                    return ScannedFile::CachedParseError {
+                        message: err_meta.error_msg.clone(),
+                    };
+                }
                 match String::from_utf8(raw_bytes) {
                     Ok(source) => ScannedFile::CacheMiss {
                         module: mod_info.clone(),
@@ -530,8 +601,12 @@ impl FactStore {
                     },
                     Err(exc) => ScannedFile::Error {
                         file_path: mod_info.file_path.clone(),
+                        content_hash: Some(content_hash),
+                        module_id: mod_info.module_id.clone(),
+                        is_package: mod_info.is_package,
                         message: format!("{}: {exc}", mod_info.file_path),
                         was_cached: cached_meta.contains_key(&mod_info.file_path),
+                        was_cached_error: cached_error_meta.contains_key(&mod_info.file_path),
                     },
                 }
             })
@@ -541,6 +616,7 @@ impl FactStore {
         let mut cache_misses = 0usize;
         let mut parse_errors = Vec::new();
         let mut fp_entries: Vec<(&str, &str, &str, bool)> = Vec::with_capacity(scanned.len());
+        let mut updated_parse_errors: Vec<ParseErrorWriteRow> = Vec::new();
 
         for item in &scanned {
             match item {
@@ -555,6 +631,10 @@ impl FactStore {
                         module.module_id.as_str(),
                         module.is_package,
                     ));
+                }
+                ScannedFile::CachedParseError { message, .. } => {
+                    cache_hits += 1;
+                    parse_errors.push(message.clone());
                 }
                 ScannedFile::CacheMiss {
                     module,
@@ -571,13 +651,28 @@ impl FactStore {
                 }
                 ScannedFile::Error {
                     file_path,
+                    content_hash,
+                    module_id,
+                    is_package,
                     message,
                     was_cached,
+                    was_cached_error,
                 } => {
                     cache_misses += 1;
                     parse_errors.push(message.clone());
                     if *was_cached {
                         deleted_paths.push(file_path.clone());
+                    }
+                    if let Some(hash) = content_hash {
+                        updated_parse_errors.push((
+                            file_path.clone(),
+                            hash.clone(),
+                            module_id.clone(),
+                            i64::from(*is_package),
+                            message.clone(),
+                        ));
+                    } else if *was_cached_error {
+                        deleted_error_paths.push(file_path.clone());
                     }
                 }
             }
@@ -588,6 +683,16 @@ impl FactStore {
         let warm_unchanged = !opts.force && cache_misses == 0 && deleted_paths.is_empty();
 
         if warm_unchanged {
+            if !deleted_error_paths.is_empty() && !self.is_in_memory() {
+                let tx = self.conn.transaction()?;
+                let mut del_err =
+                    tx.prepare("DELETE FROM parse_error_cache WHERE file_path = ?1;")?;
+                for path in &deleted_error_paths {
+                    del_err.execute([path])?;
+                }
+                drop(del_err);
+                tx.commit()?;
+            }
             let mut loaded_from_disk = false;
             if self.workspace.is_none() || self.workspace_fp.as_deref() != Some(&workspace_fp) {
                 if let Ok(blob) = self.conn.query_row(
@@ -656,12 +761,29 @@ impl FactStore {
                             module.is_package,
                             content_hash,
                         )
-                        .map_err(|err| format!("{}: {err}", module.file_path))?;
-                        let blob = postcard::to_allocvec(&facts)
-                            .map_err(|err| format!("{}: {err}", module.file_path))?;
+                        .map_err(|err| {
+                            (
+                                module.file_path.clone(),
+                                content_hash.clone(),
+                                module.module_id.clone(),
+                                module.is_package,
+                                format!("{}: {err}", module.file_path),
+                            )
+                        })?;
+                        let blob = postcard::to_allocvec(&facts).map_err(|err| {
+                            (
+                                module.file_path.clone(),
+                                content_hash.clone(),
+                                module.module_id.clone(),
+                                module.is_package,
+                                format!("{}: {err}", module.file_path),
+                            )
+                        })?;
                         Ok(Some((facts, blob)))
                     }
-                    ScannedFile::CacheHit { .. } | ScannedFile::Error { .. } => Ok(None),
+                    ScannedFile::CacheHit { .. }
+                    | ScannedFile::CachedParseError { .. }
+                    | ScannedFile::Error { .. } => Ok(None),
                 })
                 .collect();
 
@@ -715,6 +837,9 @@ impl FactStore {
                         ..
                     } => match miss_res {
                         Ok(Some((facts, blob))) => {
+                            if cached_error_meta.contains_key(&module.file_path) {
+                                deleted_error_paths.push(module.file_path.clone());
+                            }
                             updated_cache.push((
                                 module.file_path,
                                 content_hash,
@@ -725,14 +850,21 @@ impl FactStore {
                             raw_modules.push(facts);
                         }
                         Ok(None) => {}
-                        Err(msg) => {
-                            parse_errors.push(msg);
-                            if cached_meta.contains_key(&module.file_path) {
-                                deleted_paths.push(module.file_path);
+                        Err((err_path, err_hash, err_mod, err_is_pkg, msg)) => {
+                            parse_errors.push(msg.clone());
+                            if cached_meta.contains_key(&err_path) {
+                                deleted_paths.push(err_path.clone());
                             }
+                            updated_parse_errors.push((
+                                err_path,
+                                err_hash,
+                                err_mod,
+                                i64::from(err_is_pkg),
+                                msg,
+                            ));
                         }
                     },
-                    ScannedFile::Error { .. } => {}
+                    ScannedFile::CachedParseError { .. } | ScannedFile::Error { .. } => {}
                 }
             }
 
@@ -748,8 +880,29 @@ impl FactStore {
                 })
                 .collect();
             let actual_workspace_fp = compute_workspace_fingerprint(&actual_entries);
+            let existing_ws_fp: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT workspace_fp FROM workspace_cache WHERE id = 1;",
+                    [],
+                    |row| row.get(0),
+                )
+                .ok();
+            let existing_sqlite_fp: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'sqlite_workspace_fp';",
+                    [],
+                    |row| row.get(0),
+                )
+                .ok();
+            let ws_fp_unchanged =
+                !opts.force && existing_ws_fp.as_deref() == Some(actual_workspace_fp.as_str());
+            let sqlite_already_synced =
+                !opts.force && existing_sqlite_fp.as_deref() == Some(actual_workspace_fp.as_str());
+
             let workspace = resolve_workspace(&raw_modules);
-            let ws_blob = if self.is_in_memory() {
+            let ws_blob = if self.is_in_memory() || ws_fp_unchanged {
                 None
             } else {
                 Some(postcard::to_allocvec(&workspace)?)
@@ -761,18 +914,27 @@ impl FactStore {
                     &tx,
                     &updated_cache,
                     &deleted_paths,
+                    &updated_parse_errors,
+                    &deleted_error_paths,
                     ws_blob
                         .as_deref()
                         .map(|b| (actual_workspace_fp.as_str(), b)),
+                    !sqlite_already_synced,
                 )?;
                 tx.commit()?;
             }
 
             self.workspace = Some(workspace);
             self.workspace_fp = Some(actual_workspace_fp);
-            self.entrypoints.clear();
-            self.sqlite_facts_stale = true;
-            self.sqlite_entrypoints_stale = false;
+            if sqlite_already_synced {
+                self.sqlite_facts_stale = false;
+                self.sqlite_entrypoints_stale = false;
+                self.entrypoints = self.load_entrypoints_from_sqlite()?;
+            } else {
+                self.entrypoints.clear();
+                self.sqlite_facts_stale = true;
+                self.sqlite_entrypoints_stale = false;
+            }
         }
 
         if opts.materialize_sqlite {
@@ -879,12 +1041,22 @@ fn write_cache_updates(
     tx: &Transaction<'_>,
     updated_cache: &[CacheWriteRow],
     deleted_paths: &[String],
+    updated_parse_errors: &[ParseErrorWriteRow],
+    deleted_error_paths: &[String],
     workspace_cache: Option<(&str, &[u8])>,
+    invalidate_sqlite: bool,
 ) -> Result<(), PywardError> {
     if !deleted_paths.is_empty() {
         let mut del_stmt = tx.prepare("DELETE FROM file_cache WHERE file_path = ?1;")?;
         for path in deleted_paths {
             del_stmt.execute([path])?;
+        }
+    }
+
+    if !deleted_error_paths.is_empty() {
+        let mut del_err = tx.prepare("DELETE FROM parse_error_cache WHERE file_path = ?1;")?;
+        for path in deleted_error_paths {
+            del_err.execute([path])?;
         }
     }
 
@@ -904,13 +1076,31 @@ fn write_cache_updates(
         }
     }
 
+    if !updated_parse_errors.is_empty() {
+        let mut err_stmt = tx.prepare(
+            "INSERT OR REPLACE INTO parse_error_cache(file_path, content_hash, module_id, is_package, error_msg) \
+             VALUES (?1, ?2, ?3, ?4, ?5);",
+        )?;
+        for (file_path, content_hash, module_id, is_package, error_msg) in updated_parse_errors {
+            err_stmt.execute(params![
+                file_path,
+                content_hash,
+                module_id,
+                is_package,
+                error_msg
+            ])?;
+        }
+    }
+
     if let Some((workspace_fp, workspace_blob)) = workspace_cache {
         tx.execute(
             "INSERT OR REPLACE INTO workspace_cache(id, workspace_fp, workspace_blob) VALUES (1, ?1, ?2);",
             params![workspace_fp, workspace_blob],
         )?;
     }
-    tx.execute("DELETE FROM meta WHERE key = 'sqlite_workspace_fp';", [])?;
+    if invalidate_sqlite {
+        tx.execute("DELETE FROM meta WHERE key = 'sqlite_workspace_fp';", [])?;
+    }
     Ok(())
 }
 

@@ -12,7 +12,8 @@ Correct cross-file Python static analysis (imports, `__init__.py` re-exports, al
 Separate indexing into two strict passes backed by SQLite Schema v2 (`SCHEMA_VERSION = 2` in [schema.rs](../../crates/pyward-core/src/schema.rs)):
 
 1. **Pass 1 (`discovery.rs`, `extractor.rs`) — Per-file AST extraction cached by SHA-256:**
-   - Produces self-contained `RawModuleFacts` binary-cached (`postcard`) per file in `file_cache(file_path, content_hash, module_id, is_package, raw_blob)`.
+   - Resolves `src/` layouts, `[tool.uv.workspace]` members, unique nested `pyproject.toml` subpackages, `[tool.pyward]` settings (`source_roots`, `exclude`), `--exclude` globs, `.gitignore`, and dot-directory exclusions.
+   - Produces self-contained `RawModuleFacts` binary-cached (`postcard`) per file in `file_cache(file_path, content_hash, module_id, is_package, raw_blob)` and caches unparseable syntax fixtures in `parse_error_cache` so broken test files never defeat `workspace_cache` or incremental SQLite materialization.
    - Kept decoupled from Pass 2 linking, SQLite queries, and CLI printing (enforced by crate separation and `pyward-core` stdout/stderr deny lints; Stage 1 `.pyward/rules/architecture.yaml` was retired at R5).
 2. **Pass 2 (`resolver.rs`) — Whole-workspace cross-file linking + lazy SQLite materialization (`store.rs`):**
    - Links all active `RawModuleFacts` in memory into `ResolvedWorkspace` (cached in `workspace_cache` via `postcard` for instant 0-change warm loads), resolving transitive `__init__.py` re-exports (with cycle guards), local/module import bindings, inheritance hierarchies, decorators, parameter annotations/defaults, `refs`, and `call_sites`.

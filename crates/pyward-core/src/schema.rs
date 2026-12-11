@@ -24,7 +24,7 @@ pub const ALL_FACT_TABLES: [&str; 11] = [
 ];
 
 /// All tables in reverse foreign-key drop order.
-pub const ALL_TABLES: [&str; 14] = [
+pub const ALL_TABLES: [&str; 15] = [
     "entrypoints",
     "dynamic_escapes",
     "call_sites",
@@ -37,6 +37,7 @@ pub const ALL_TABLES: [&str; 14] = [
     "symbols",
     "modules",
     "workspace_cache",
+    "parse_error_cache",
     "file_cache",
     "meta",
 ];
@@ -65,6 +66,14 @@ CREATE TABLE IF NOT EXISTS file_cache (
     module_id    TEXT NOT NULL,
     is_package   INTEGER NOT NULL CHECK (is_package IN (0, 1)),
     raw_blob     BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS parse_error_cache (
+    file_path    TEXT PRIMARY KEY,
+    content_hash TEXT NOT NULL,
+    module_id    TEXT NOT NULL,
+    is_package   INTEGER NOT NULL CHECK (is_package IN (0, 1)),
+    error_msg    TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS workspace_cache (

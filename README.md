@@ -109,10 +109,20 @@ repos:
    ```bash
    pyward test-rules examples/rules
    ```
-4. **Gate PRs in pre-commit and CI** with `--diff` (catching only newly introduced violations), structured JSON/SARIF witness paths, and opt-in-only inline suppression control:
+4. **Gate PRs in pre-commit and CI** with `--diff` (catching only newly introduced violations), `--exclude` / `[tool.pyward]` configuration, structured JSON/SARIF witness paths, and opt-in-only inline suppression control:
    ```bash
-   pyward check . --diff origin/main --format json
+   pyward check . --diff origin/main --exclude "tests/**" --format json
    ```
+
+### Discovery & `pyproject.toml` Configuration (`[tool.pyward]`)
+
+By default, `pyward` respects `.gitignore`, skips dot-directories (`.git/`, `.venv/`, `.agents/`, etc.) and build caches, and auto-detects `src/` layouts, `[tool.uv.workspace]` members, and unique nested `pyproject.toml` packages (emitting an actionable `--source-root` hint if no internal imports resolve). You can also configure discovery persistently in `pyproject.toml`:
+
+```toml
+[tool.pyward]
+source_roots = ["backend"]
+exclude = ["tests/**", "examples/**", "*_pb2.py"]
+```
 
 ---
 

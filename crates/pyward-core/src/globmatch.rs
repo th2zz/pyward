@@ -79,24 +79,34 @@ fn match_char_class(ch: char, rest: &[char]) -> Option<(bool, usize)> {
     Some((matched, i + 1))
 }
 
-/// Match a dotted Python module ID against a glob pattern (`**` matches 0+ segments).
-pub fn match_module(module_id: &str, pattern: &str) -> bool {
+/// Match a delimited path or module string against a glob pattern (`**` matches 0+ segments).
+fn match_delimited(value: &str, pattern: &str, sep: char) -> bool {
     if pattern == "**" {
         return true;
     }
-    let mod_parts: Vec<&str> = if module_id.is_empty() {
+    let val_parts: Vec<&str> = if value.is_empty() {
         Vec::new()
     } else {
-        module_id.split('.').collect()
+        value.split(sep).collect()
     };
     let pat_parts: Vec<&str> = if pattern.is_empty() {
         Vec::new()
     } else {
-        pattern.split('.').collect()
+        pattern.split(sep).collect()
     };
 
     let mut memo: HashMap<(usize, usize), bool> = HashMap::new();
-    dp(&mod_parts, &pat_parts, 0, 0, &mut memo)
+    dp(&val_parts, &pat_parts, 0, 0, &mut memo)
+}
+
+/// Match a dotted Python module ID against a glob pattern (`**` matches 0+ segments).
+pub fn match_module(module_id: &str, pattern: &str) -> bool {
+    match_delimited(module_id, pattern, '.')
+}
+
+/// Match a POSIX relative file/directory path against a glob pattern (`**` matches 0+ segments).
+pub fn match_path_glob(rel_path: &str, pattern: &str) -> bool {
+    match_delimited(rel_path, pattern, '/')
 }
 
 fn dp(

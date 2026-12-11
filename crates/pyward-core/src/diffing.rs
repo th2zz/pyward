@@ -60,6 +60,18 @@ pub fn filter_diff_diagnostics(
     current_diags: Vec<Diagnostic>,
     source_roots: Option<&[PathBuf]>,
 ) -> Result<Vec<Diagnostic>, PywardError> {
+    filter_diff_diagnostics_with_excludes(root, base_ref, rules, current_diags, source_roots, &[])
+}
+
+/// Return only diagnostics newly introduced relative to `base_ref`, applying `excludes`.
+pub fn filter_diff_diagnostics_with_excludes(
+    root: &Path,
+    base_ref: &str,
+    rules: &[RuleSpec],
+    current_diags: Vec<Diagnostic>,
+    source_roots: Option<&[PathBuf]>,
+    excludes: &[String],
+) -> Result<Vec<Diagnostic>, PywardError> {
     let verify = Command::new("git")
         .arg("-C")
         .arg(root)
@@ -134,7 +146,7 @@ pub fn filter_diff_diagnostics(
     base_store.index_with_options(
         &snapshot_dir,
         base_source_roots.as_deref(),
-        IndexOptions::in_memory(false),
+        IndexOptions::in_memory(false).with_excludes(excludes.to_vec()),
     )?;
     let base_diags = evaluate_rules(&mut base_store, &snapshot_dir, rules)?;
 

@@ -828,3 +828,303 @@ rules:
 
     assert!(evaluate_rules(&mut store, dir.path(), &tier2_write).is_err());
 }
+
+#[test]
+fn parse_error_file_preserves_warm_cache_and_sqlite_materialization() {
+    let dir = TempDir::new().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("app/__init__.py", ""),
+            ("app/core.py", "def ok() -> int:\n    return 1\n"),
+            ("tests/syntax_error.py", "def broken(:\n"),
+        ],
+    );
+
+    let db_path = dir.path().join(".pyward/cache.sqlite");
+    let db_str = db_path.to_string_lossy().into_owned();
+
+    // Run 1: cold full SQLite materialization with 1 parse-error fixture.
+    {
+        let mut store = FactStore::open(&db_str).unwrap();
+        let stats = store.index(dir.path(), None, false).unwrap();
+        assert_eq!(stats.total_files, 3);
+        assert_eq!(stats.parse_errors.len(), 1);
+        assert_eq!(stats.table_counts.get("modules").copied(), Some(2));
+    }
+
+    // Run 2: reopening the store with 0 edits must hit both file_cache and parse_error_cache
+    // and preserve meta.sqlite_workspace_fp so SQLite is NOT re-materialized.
+    {
+        let mut store = FactStore::open(&db_str).unwrap();
+        let stats = store
+            .index_with_options(dir.path(), None, IndexOptions::in_memory(false))
+            .unwrap();
+        assert_eq!(stats.cache_hits, 3);
+        assert_eq!(stats.cache_misses, 0);
+        assert_eq!(stats.parse_errors.len(), 1);
+
+        let (_, fp_rows) = store
+            .query("SELECT value FROM meta WHERE key = 'sqlite_workspace_fp';")
+            .unwrap();
+        assert_eq!(fp_rows.len(), 1);
+
+        let (_, parsed_err_rows) = store
+            .query("SELECT file_path FROM parse_error_cache;")
+            .unwrap();
+        assert_eq!(parsed_err_rows.len(), 1);
+    }
+
+    // Fixing the syntax error clears parse_error_cache and updates module count to 3.
+    fs::write(
+        dir.path().join("tests/syntax_error.py"),
+        "def fixed() -> int:\n    return 2\n",
+    )
+    .unwrap();
+    {
+        let mut store = FactStore::open(&db_str).unwrap();
+        let stats = store.index(dir.path(), None, false).unwrap();
+        assert_eq!(stats.parse_errors.len(), 0);
+        assert_eq!(stats.table_counts.get("modules").copied(), Some(3));
+        let (_, parsed_err_rows) = store
+            .query("SELECT file_path FROM parse_error_cache;")
+            .unwrap();
+        assert_eq!(parsed_err_rows.len(), 0);
+    }
+}
+
+#[test]
+fn dead_symbols_scoping_keeps_test_callers_alive() {
+    let dir = TempDir::new().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("app/__init__.py", ""),
+            (
+                "app/helpers.py",
+                "def used_by_tests() -> int:\n    return 1\n\ndef orphaned_in_app() -> int:\n    return 2\n",
+            ),
+            (
+                "tests/test_helpers.py",
+                "from app.helpers import used_by_tests\n\ndef non_test_helper() -> int:\n    return 3\n\ndef test_ok() -> None:\n    assert used_by_tests() == 1\n",
+            ),
+            (
+                "rules.yaml",
+                r"
+rules:
+  - id: app-dead-symbols
+    kind: dead_symbols
+    in_modules: ['app.**']
+    exclude_modules: ['tests.**']
+    entrypoint_packs: ['pytest']
+    message: Unused app symbol.
+",
+            ),
+        ],
+    );
+
+    let rules = load_rules(&dir.path().join("rules.yaml"), false).unwrap();
+    let mut store = FactStore::open(":memory:").unwrap();
+    store
+        .index_with_options(dir.path(), None, IndexOptions::in_memory(false))
+        .unwrap();
+    let diags = evaluate_rules(&mut store, dir.path(), &rules).unwrap();
+    assert_eq!(
+        diags.len(),
+        1,
+        "expected only app.helpers:orphaned_in_app: {diags:?}"
+    );
+    assert_eq!(
+        diags[0].primary_location.symbol.as_deref(),
+        Some("app.helpers:orphaned_in_app")
+    );
+}
+
+#[test]
+fn dead_symbols_wildcard_import_downgrades_confidence() {
+    let dir = TempDir::new().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("pkg/__init__.py", "from .memory import *\n"),
+            (
+                "pkg/memory.py",
+                "def unreferenced_fn() -> int:\n    return 99\n",
+            ),
+            (
+                "pkg/clean.py",
+                "def clean_dead_fn() -> int:\n    return 1\n",
+            ),
+            (
+                "rules_high.yaml",
+                r"
+rules:
+  - id: dead-high
+    kind: dead_symbols
+    entrypoint_packs: ['pytest']
+    min_confidence: high
+    downgrade_on_dynamic_escapes: true
+    message: Dead symbol.
+",
+            ),
+            (
+                "rules_medium.yaml",
+                r"
+rules:
+  - id: dead-medium
+    kind: dead_symbols
+    entrypoint_packs: ['pytest']
+    min_confidence: medium
+    downgrade_on_dynamic_escapes: true
+    message: Dead symbol.
+",
+            ),
+        ],
+    );
+
+    let high_rules = load_rules(&dir.path().join("rules_high.yaml"), false).unwrap();
+    let med_rules = load_rules(&dir.path().join("rules_medium.yaml"), false).unwrap();
+
+    let mut store = FactStore::open(":memory:").unwrap();
+    store
+        .index_with_options(dir.path(), None, IndexOptions::in_memory(false))
+        .unwrap();
+
+    let high_diags = evaluate_rules(&mut store, dir.path(), &high_rules).unwrap();
+    assert_eq!(high_diags.len(), 1);
+    assert_eq!(
+        high_diags[0].primary_location.symbol.as_deref(),
+        Some("pkg.clean:clean_dead_fn")
+    );
+
+    let med_diags = evaluate_rules(&mut store, dir.path(), &med_rules).unwrap();
+    assert_eq!(med_diags.len(), 2);
+    let mem_diag = med_diags
+        .iter()
+        .find(|d| d.primary_location.symbol.as_deref() == Some("pkg.memory:unreferenced_fn"))
+        .unwrap();
+    assert_eq!(mem_diag.confidence, "medium");
+    assert_eq!(mem_diag.uncertainty.len(), 1);
+}
+
+#[test]
+fn require_contract_ignore_lazy_and_disabled_bool_clauses() {
+    let dir = TempDir::new().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("app/__init__.py", ""),
+            ("app/views/__init__.py", ""),
+            ("app/views/page.py", "class View:\n    pass\n"),
+            ("app/db.py", "class Model:\n    pass\n"),
+            (
+                "app/models_lazy.py",
+                r"
+from app.db import Model
+
+class LazyModel(Model):
+    def url(self):
+        from app.views.page import View
+        return View
+",
+            ),
+            (
+                "app/models_eager.py",
+                r"
+from app.db import Model
+from app.views.page import View
+
+class EagerModel(Model):
+    def render(self, untyped):
+        return View
+",
+            ),
+            (
+                "rules.yaml",
+                r"
+rules:
+  - id: models-no-eager-views
+    kind: require_contract
+    where:
+      symbol_kind: class
+      inherits_from: 'app.db:Model'
+    ignore_lazy: true
+    require_all:
+      require_typed_params: false
+      require_return_annotation: false
+    forbid:
+      imports: ['app.views.**']
+    message: Model must not eagerly import views.
+",
+            ),
+        ],
+    );
+
+    let rules = load_rules(&dir.path().join("rules.yaml"), false).unwrap();
+    let mut store = FactStore::open(":memory:").unwrap();
+    store
+        .index_with_options(dir.path(), None, IndexOptions::in_memory(false))
+        .unwrap();
+    let diags = evaluate_rules(&mut store, dir.path(), &rules).unwrap();
+    assert_eq!(diags.len(), 1, "expected only EagerModel: {diags:?}");
+    assert_eq!(
+        diags[0].primary_location.symbol.as_deref(),
+        Some("app.models_eager:EagerModel")
+    );
+}
+
+#[test]
+fn fastapi_auth_contract_matches_param_or_decorator_dependencies() {
+    let dir = TempDir::new().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("app/__init__.py", ""),
+            ("app/auth.py", "class CurrentUser:\n    pass\n"),
+            (
+                "app/routes.py",
+                r#"
+from app.auth import CurrentUser
+
+@router.post("/items")
+def by_param(user: CurrentUser):
+    return {}
+
+@router.patch("/items", dependencies=[Depends(superuser)])
+def by_decorator_kwarg():
+    return {}
+
+@router.delete("/items")
+def unauthenticated():
+    return {}
+"#,
+            ),
+            (
+                "rules.yaml",
+                r"
+rules:
+  - id: mutating-routes-auth
+    kind: require_contract
+    where:
+      decorated_with: ['router.post', 'router.patch', 'router.delete']
+    require_any:
+      has_parameter_annotation: ['CurrentUser', 'app.auth:CurrentUser']
+      has_decorator_kwarg: ['dependencies']
+    message: Route needs auth.
+",
+            ),
+        ],
+    );
+
+    let rules = load_rules(&dir.path().join("rules.yaml"), false).unwrap();
+    let mut store = FactStore::open(":memory:").unwrap();
+    store
+        .index_with_options(dir.path(), None, IndexOptions::in_memory(false))
+        .unwrap();
+    let diags = evaluate_rules(&mut store, dir.path(), &rules).unwrap();
+    assert_eq!(diags.len(), 1, "expected only unauthenticated: {diags:?}");
+    assert_eq!(
+        diags[0].primary_location.symbol.as_deref(),
+        Some("app.routes:unauthenticated")
+    );
+}

@@ -493,3 +493,258 @@ fn check_then_facts_sql_transitions_lazily_on_disk() {
     let facts_json: Value = serde_json::from_slice(&facts_out.stdout).unwrap();
     assert_eq!(facts_json["rows"][0]["n"], 3);
 }
+
+#[test]
+fn nested_pyproject_auto_discovery_and_exclude_filtering() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    fs::create_dir_all(root.join(".agents/skills")).unwrap();
+    fs::write(
+        root.join(".agents/skills/helper.py"),
+        "import os\nX = os.getenv('SECRET')\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("backend/app")).unwrap();
+    fs::create_dir_all(root.join("backend/tests")).unwrap();
+    fs::write(
+        root.join("backend/pyproject.toml"),
+        "[project]\nname = 'app'\n",
+    )
+    .unwrap();
+    fs::write(root.join("backend/app/__init__.py"), "").unwrap();
+    fs::write(root.join("backend/app/db.py"), "def q():\n    return 1\n").unwrap();
+    fs::write(
+        root.join("backend/app/main.py"),
+        "from app.db import q\n\ndef run():\n    return q()\n",
+    )
+    .unwrap();
+    fs::write(root.join("backend/tests/test_db.py"), "import os\n").unwrap();
+
+    // Auto-discovers backend/ via unique nested pyproject.toml, skips .agents/, and honors --exclude.
+    let facts_out = Command::new(pyward_bin())
+        .arg("facts")
+        .arg(root)
+        .args([
+            "--db",
+            ":memory:",
+            "--exclude",
+            "backend/tests/**",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        facts_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&facts_out.stderr)
+    );
+    let facts_json: Value = serde_json::from_slice(&facts_out.stdout).unwrap();
+    assert_eq!(facts_json["total_files"], 3);
+    assert_eq!(facts_json["table_counts"]["imports"], 1);
+    assert!(
+        !String::from_utf8_lossy(&facts_out.stderr).contains("hint:"),
+        "unexpected hint when auto-discovery succeeded: {}",
+        String::from_utf8_lossy(&facts_out.stderr)
+    );
+}
+
+#[test]
+fn anti_cheating_three_mode_suppression_enforcement() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("pkg")).unwrap();
+    fs::write(root.join("pkg/__init__.py"), "").unwrap();
+    fs::write(
+        root.join("pkg/app.py"),
+        r#"
+from os import getenv
+
+def bad_default():
+    # pyward: ignore[no-env-default] -- bypass attempt
+    return getenv("A")
+
+def bad_missing_reason():
+    # pyward: ignore[no-env-optin]
+    return getenv("B")
+
+def ok_reasoned():
+    # pyward: ignore[no-env-optin] -- approved legacy adapter
+    return getenv("C")
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("rules.yaml"),
+        r"
+rules:
+  - id: no-env-default
+    kind: forbid_usage
+    targets: ['os:getenv']
+    forbid_in: ['pkg.**']
+    message: Disallow direct getenv by default.
+  - id: no-env-optin
+    kind: forbid_usage
+    targets: ['os:getenv']
+    forbid_in: ['pkg.**']
+    allow_inline_ignore: true
+    require_ignore_reason: true
+    message: Disallow direct getenv unless documented.
+",
+    )
+    .unwrap();
+
+    let out = Command::new(pyward_bin())
+        .arg("check")
+        .arg(root)
+        .args([
+            "--rules",
+            "rules.yaml",
+            "--db",
+            ":memory:",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let diags = payload["diagnostics"].as_array().unwrap();
+
+    let default_hits: Vec<&Value> = diags
+        .iter()
+        .filter(|d| d["rule_id"] == "no-env-default")
+        .collect();
+    assert_eq!(
+        default_hits.len(),
+        3,
+        "default allow_inline_ignore=false must reject ignores"
+    );
+
+    let optin_hits: Vec<&Value> = diags
+        .iter()
+        .filter(|d| d["rule_id"] == "no-env-optin")
+        .collect();
+    // bad_default (wrong rule id), bad_missing_reason (missing -- <reason>), NOT ok_reasoned
+    assert_eq!(optin_hits.len(), 2, "got optin hits: {optin_hits:?}");
+}
+
+#[test]
+fn aliased_reexported_sql_and_env_guardrails_with_diff_ratchet() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("app/db")).unwrap();
+    fs::write(
+        root.join("app/db/__init__.py"),
+        "from sqlalchemy import text as raw_sql\n",
+    )
+    .unwrap();
+    fs::write(root.join("app/__init__.py"), "").unwrap();
+    fs::write(
+        root.join("app/service.py"),
+        "def baseline_ok() -> int:\n    return 1\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("rules.yaml"),
+        r"
+rules:
+  - id: no-fstring-sql
+    kind: call_contract
+    targets: ['sqlalchemy:text']
+    forbid_arg_kinds: ['fstring', 'str_format']
+    message: Do not interpolate SQL strings.
+  - id: no-env-in-service
+    kind: forbid_usage
+    targets: ['os:getenv']
+    forbid_in: ['app.service']
+    message: Do not call getenv in service layer.
+",
+    )
+    .unwrap();
+
+    assert!(
+        Command::new("git")
+            .args(["-C", root.to_str().unwrap(), "init"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args([
+                "-C",
+                root.to_str().unwrap(),
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "add",
+                ".",
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args([
+                "-C",
+                root.to_str().unwrap(),
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-m",
+                "init",
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    fs::write(
+        root.join("app/service.py"),
+        r#"
+from os import getenv as peek_env
+from app.db import raw_sql as exec_text
+
+def sneaky(uid: str):
+    key = peek_env("API_KEY")
+    return exec_text(f"SELECT '{key}' FROM t WHERE id = {uid}")
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(pyward_bin())
+        .arg("check")
+        .arg(root)
+        .args([
+            "--rules",
+            "rules.yaml",
+            "--db",
+            ":memory:",
+            "--diff",
+            "HEAD",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rule_ids: Vec<&str> = payload["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["rule_id"].as_str().unwrap())
+        .collect();
+    assert!(rule_ids.contains(&"no-fstring-sql"), "got: {rule_ids:?}");
+    assert!(rule_ids.contains(&"no-env-in-service"), "got: {rule_ids:?}");
+}

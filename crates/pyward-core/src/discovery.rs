@@ -1,9 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::PywardError;
-use crate::globmatch::fnmatch_case;
+use crate::globmatch::{fnmatch_case, match_path_glob};
+use crate::models::ResolvedWorkspace;
 
 /// Directories always excluded during workspace Python file discovery.
 pub const DEFAULT_EXCLUDED_DIRS: [&str; 15] = [
@@ -33,8 +34,99 @@ pub struct DiscoveredModule {
     pub is_package: bool,
 }
 
+/// Project-level discovery configuration read from `pyproject.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectConfig {
+    pub source_roots: Vec<PathBuf>,
+    pub exclude: Vec<String>,
+    pub uv_workspace_members: Vec<PathBuf>,
+}
+
+fn read_toml_string_list(val: Option<&toml::Value>) -> Vec<String> {
+    let Some(val) = val else {
+        return Vec::new();
+    };
+    if let Some(s) = val.as_str() {
+        return vec![s.to_owned()];
+    }
+    val.as_array().map_or_default(|arr| {
+        arr.iter()
+            .filter_map(toml::Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect()
+    })
+}
+
+/// Load optional `[tool.pyward]` and `[tool.uv.workspace]` settings from `root/pyproject.toml`.
+pub fn load_project_config(root: &Path) -> ProjectConfig {
+    let pyproject = root.join("pyproject.toml");
+    let Ok(text) = fs::read_to_string(pyproject) else {
+        return ProjectConfig::default();
+    };
+    let Ok(toml::Value::Table(doc)) = text.parse::<toml::Value>() else {
+        return ProjectConfig::default();
+    };
+    let Some(toml::Value::Table(tool)) = doc.get("tool") else {
+        return ProjectConfig::default();
+    };
+    let pyward_tbl = tool.get("pyward").and_then(toml::Value::as_table);
+    let uv_members = tool
+        .get("uv")
+        .and_then(toml::Value::as_table)
+        .and_then(|uv| uv.get("workspace"))
+        .and_then(toml::Value::as_table)
+        .map_or_default(|ws| {
+            read_toml_string_list(ws.get("members"))
+                .into_iter()
+                .filter(|m| !m.contains('*'))
+                .map(PathBuf::from)
+                .collect()
+        });
+    ProjectConfig {
+        source_roots: pyward_tbl.map_or_default(|tbl| {
+            read_toml_string_list(tbl.get("source_roots"))
+                .into_iter()
+                .map(PathBuf::from)
+                .collect()
+        }),
+        exclude: pyward_tbl.map_or_default(|tbl| read_toml_string_list(tbl.get("exclude"))),
+        uv_workspace_members: uv_members,
+    }
+}
+
 fn is_excluded_name(name: &str) -> bool {
-    DEFAULT_EXCLUDED_DIRS.contains(&name) || name.ends_with(".egg-info")
+    name.starts_with('.') || DEFAULT_EXCLUDED_DIRS.contains(&name) || name.ends_with(".egg-info")
+}
+
+fn matches_exclude_patterns(rel_posix: &str, is_dir: bool, patterns: &[String]) -> bool {
+    let parts: Vec<&str> = rel_posix.split('/').collect();
+    for raw in patterns {
+        let norm = raw
+            .trim()
+            .trim_start_matches("./")
+            .trim_start_matches('/')
+            .trim_end_matches('/');
+        if norm.is_empty() {
+            continue;
+        }
+        if !norm.contains('/') {
+            if parts.iter().any(|part| fnmatch_case(part, norm)) {
+                return true;
+            }
+            continue;
+        }
+        if match_path_glob(rel_posix, norm) {
+            return true;
+        }
+        if is_dir
+            && let Some(dir_prefix) = norm.strip_suffix("/**")
+            && !dir_prefix.is_empty()
+            && match_path_glob(rel_posix, dir_prefix)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn load_gitignore_patterns(root: &Path) -> Vec<String> {
@@ -134,6 +226,7 @@ struct WalkContext<'a> {
     skip_dirs: &'a BTreeSet<PathBuf>,
     resolved_root: &'a Path,
     gitignore_patterns: &'a [String],
+    exclude_patterns: &'a [String],
     seen_files: &'a mut BTreeSet<String>,
     seen_dirs: BTreeSet<PathBuf>,
     discovered: &'a mut Vec<DiscoveredModule>,
@@ -179,7 +272,9 @@ fn walk_scan_root(current_dir: &Path, ctx: &mut WalkContext<'_>) -> Result<(), P
         if ctx.seen_files.contains(&rel_workspace) {
             continue;
         }
-        if matches_gitignore(&rel_workspace, false, ctx.gitignore_patterns) {
+        if matches_gitignore(&rel_workspace, false, ctx.gitignore_patterns)
+            || matches_exclude_patterns(&rel_workspace, false, ctx.exclude_patterns)
+        {
             continue;
         }
 
@@ -212,7 +307,9 @@ fn walk_scan_root(current_dir: &Path, ctx: &mut WalkContext<'_>) -> Result<(), P
             Ok(rel) => path_to_posix(rel),
             Err(_) => dname,
         };
-        if matches_gitignore(&rel_dir_posix, true, ctx.gitignore_patterns) {
+        if matches_gitignore(&rel_dir_posix, true, ctx.gitignore_patterns)
+            || matches_exclude_patterns(&rel_dir_posix, true, ctx.exclude_patterns)
+        {
             continue;
         }
         walk_scan_root(&candidate_dir, ctx)?;
@@ -221,18 +318,59 @@ fn walk_scan_root(current_dir: &Path, ctx: &mut WalkContext<'_>) -> Result<(), P
     Ok(())
 }
 
-/// Discover all Python files in `root` and map them to dotted module IDs.
-pub fn discover_modules(
-    root: &Path,
-    source_roots: Option<&[PathBuf]>,
-) -> Result<Vec<DiscoveredModule>, PywardError> {
-    let resolved_root = fs::canonicalize(root)?;
-    let gitignore_patterns = load_gitignore_patterns(&resolved_root);
+fn detect_unique_nested_pyproject_root(resolved_root: &Path) -> Option<(PathBuf, PathBuf)> {
+    if resolved_root.join("pyproject.toml").is_file() {
+        return None;
+    }
+    let Ok(entries) = fs::read_dir(resolved_root) else {
+        return None;
+    };
+    let mut nested_roots: Vec<PathBuf> = Vec::new();
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_excluded_name(&name) {
+            continue;
+        }
+        let path = entry.path();
+        if (ft.is_dir() || (ft.is_symlink() && path.is_dir()))
+            && path.join("pyproject.toml").is_file()
+            && let Ok(canon) = fs::canonicalize(&path)
+        {
+            nested_roots.push(canon);
+        }
+    }
+    if nested_roots.len() != 1 {
+        return None;
+    }
+    let nested = nested_roots.into_iter().next()?;
+    let nested_src = nested.join("src");
+    let source_root = if nested_src.is_dir() && !nested_src.join("__init__.py").is_file() {
+        fs::canonicalize(&nested_src).ok()?
+    } else {
+        nested.clone()
+    };
+    Some((source_root, nested))
+}
+
+fn resolve_roots_to_scan(
+    resolved_root: &Path,
+    explicit_source_roots: Option<&[PathBuf]>,
+    project_cfg: &ProjectConfig,
+) -> Result<Vec<(PathBuf, BTreeSet<PathBuf>)>, PywardError> {
+    let configured_srs: Option<&[PathBuf]> = match explicit_source_roots {
+        Some(srs) if !srs.is_empty() => Some(srs),
+        _ if !project_cfg.source_roots.is_empty() => Some(&project_cfg.source_roots),
+        _ => None,
+    };
 
     let mut roots_to_scan: Vec<(PathBuf, BTreeSet<PathBuf>)> = Vec::new();
-    if let Some(srs) = source_roots
-        && !srs.is_empty()
-    {
+    if let Some(srs) = configured_srs {
         for sr in srs {
             let candidate = if sr.is_absolute() {
                 sr.clone()
@@ -244,18 +382,69 @@ pub fn discover_modules(
                 roots_to_scan.push((canon, BTreeSet::new()));
             }
         }
-    } else {
-        let src_dir = resolved_root.join("src");
-        if src_dir.is_dir() && !src_dir.join("__init__.py").is_file() {
-            let canon_src = fs::canonicalize(&src_dir)?;
-            let mut skip = BTreeSet::new();
-            skip.insert(canon_src.clone());
-            roots_to_scan.push((canon_src, BTreeSet::new()));
-            roots_to_scan.push((resolved_root.clone(), skip));
-        } else {
-            roots_to_scan.push((resolved_root.clone(), BTreeSet::new()));
-        }
+        return Ok(roots_to_scan);
     }
+
+    let src_dir = resolved_root.join("src");
+    if src_dir.is_dir() && !src_dir.join("__init__.py").is_file() {
+        let canon_src = fs::canonicalize(&src_dir)?;
+        let mut skip = BTreeSet::new();
+        skip.insert(canon_src.clone());
+        roots_to_scan.push((canon_src, BTreeSet::new()));
+        roots_to_scan.push((resolved_root.to_path_buf(), skip));
+    } else if !project_cfg.uv_workspace_members.is_empty() {
+        let mut skip = BTreeSet::new();
+        for member in &project_cfg.uv_workspace_members {
+            let member_dir = resolved_root.join(member);
+            if member_dir.is_dir()
+                && let Ok(canon_member) = fs::canonicalize(&member_dir)
+            {
+                let member_src = canon_member.join("src");
+                if member_src.is_dir() && !member_src.join("__init__.py").is_file() {
+                    if let Ok(canon_ms) = fs::canonicalize(&member_src) {
+                        roots_to_scan.push((canon_ms, BTreeSet::new()));
+                    }
+                } else {
+                    roots_to_scan.push((canon_member.clone(), BTreeSet::new()));
+                }
+                skip.insert(canon_member);
+            }
+        }
+        roots_to_scan.push((resolved_root.to_path_buf(), skip));
+    } else if let Some((nested_sr, skip_root)) = detect_unique_nested_pyproject_root(resolved_root)
+    {
+        let mut skip = BTreeSet::new();
+        skip.insert(skip_root);
+        roots_to_scan.push((nested_sr, BTreeSet::new()));
+        roots_to_scan.push((resolved_root.to_path_buf(), skip));
+    } else {
+        roots_to_scan.push((resolved_root.to_path_buf(), BTreeSet::new()));
+    }
+
+    Ok(roots_to_scan)
+}
+
+/// Discover all Python files in `root` and map them to dotted module IDs.
+pub fn discover_modules(
+    root: &Path,
+    source_roots: Option<&[PathBuf]>,
+) -> Result<Vec<DiscoveredModule>, PywardError> {
+    discover_modules_with_excludes(root, source_roots, &[])
+}
+
+/// Discover Python files in `root`, applying `[tool.pyward]` config and exclude globs.
+pub fn discover_modules_with_excludes(
+    root: &Path,
+    source_roots: Option<&[PathBuf]>,
+    excludes: &[String],
+) -> Result<Vec<DiscoveredModule>, PywardError> {
+    let resolved_root = fs::canonicalize(root)?;
+    let gitignore_patterns = load_gitignore_patterns(&resolved_root);
+    let project_cfg = load_project_config(&resolved_root);
+    let mut merged_excludes = project_cfg.exclude.clone();
+    merged_excludes.extend(excludes.iter().cloned());
+
+    let roots_to_scan = resolve_roots_to_scan(&resolved_root, source_roots, &project_cfg)?;
 
     let mut seen_files = BTreeSet::new();
     let mut discovered = Vec::new();
@@ -266,6 +455,7 @@ pub fn discover_modules(
             skip_dirs: &skip_dirs,
             resolved_root: &resolved_root,
             gitignore_patterns: &gitignore_patterns,
+            exclude_patterns: &merged_excludes,
             seen_files: &mut seen_files,
             seen_dirs: BTreeSet::new(),
             discovered: &mut discovered,
@@ -275,6 +465,102 @@ pub fn discover_modules(
 
     discovered.sort_by(|a, b| a.file_path.cmp(&b.file_path));
     Ok(discovered)
+}
+
+fn find_package_parent_under(
+    root: &Path,
+    cur: &Path,
+    depth: usize,
+    pkg_name: &str,
+) -> Option<String> {
+    if depth > 2 {
+        return None;
+    }
+    let entries = fs::read_dir(cur).ok()?;
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_excluded_name(&name) {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() || (ft.is_symlink() && path.is_dir()) {
+            if depth >= 1
+                && name == pkg_name
+                && cur != root
+                && (path.join("__init__.py").is_file() || has_any_py_file(&path))
+                && let Ok(rel_parent) = cur.strip_prefix(root)
+            {
+                return Some(path_to_posix(rel_parent));
+            }
+            subdirs.push(path);
+        }
+    }
+    subdirs.sort();
+    for sub in subdirs {
+        if let Some(found) = find_package_parent_under(root, &sub, depth + 1, pkg_name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[allow(
+    clippy::case_sensitive_file_extension_comparisons,
+    reason = "Python source extensions (.py) are lowercase by PEP specification"
+)]
+fn has_any_py_file(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".py") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Suggest an explicit `--source-root` hint if no internal imports resolved despite nested packages.
+pub fn suggest_source_root_hint(root: &Path, workspace: &ResolvedWorkspace) -> Option<String> {
+    if workspace.modules.len() < 5
+        || workspace.imports.iter().any(|imp| imp.is_internal)
+        || workspace.imports.is_empty()
+    {
+        return None;
+    }
+    let mut ext_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for imp in &workspace.imports {
+        let top = imp.to_module_id.split('.').next().unwrap_or("");
+        if !top.is_empty() {
+            *ext_counts.entry(top).or_insert(0) += 1;
+        }
+    }
+    let mut ranked: Vec<(&str, usize)> = ext_counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+    let canon_root = fs::canonicalize(root).ok()?;
+    for (top_pkg, _) in ranked.into_iter().take(5) {
+        if let Some(parent_rel) = find_package_parent_under(&canon_root, &canon_root, 0, top_pkg)
+            && !parent_rel.is_empty()
+        {
+            return Some(format!(
+                "no internal imports resolved; external import '{top_pkg}' matches '{parent_rel}/{top_pkg}'. \
+                 Re-run with `--source-root {parent_rel}` or set `[tool.pyward].source_roots` in pyproject.toml."
+            ));
+        }
+    }
+    None
 }
 
 #[cfg(test)]

@@ -999,6 +999,9 @@ impl<'a> ContractContext<'a> {
                 (false, Vec::new())
             }
             ("require_typed_params", ContractClauseValue::Bool(val)) => {
+                if !*val {
+                    return (false, Vec::new());
+                }
                 let all_typed = self.params_by_sym.get(sym.id).is_none_or(|params| {
                     params
                         .iter()
@@ -1007,11 +1010,13 @@ impl<'a> ContractContext<'a> {
                         })
                         .all(|p| p.annotation_expr.is_some())
                 });
-                (if *val { all_typed } else { !all_typed }, Vec::new())
+                (all_typed, Vec::new())
             }
             ("require_return_annotation", ContractClauseValue::Bool(val)) => {
-                let has_ret = sym.ret_ann.is_some();
-                (if *val { has_ret } else { !has_ret }, Vec::new())
+                if !*val {
+                    return (false, Vec::new());
+                }
+                (sym.ret_ann.is_some(), Vec::new())
             }
             ("max_lines", ContractClauseValue::PositiveInt(max_l)) => {
                 let len = sym.end_line.saturating_sub(sym.line_no) + 1;
@@ -1020,6 +1025,16 @@ impl<'a> ContractContext<'a> {
             _ => (false, Vec::new()),
         }
     }
+}
+
+fn is_disabled_bool_clause(clause: &str, val: &ContractClauseValue) -> bool {
+    matches!(
+        (clause, val),
+        (
+            "require_typed_params" | "require_return_annotation",
+            ContractClauseValue::Bool(false)
+        )
+    )
 }
 
 fn eval_require_contract(
@@ -1100,7 +1115,7 @@ fn eval_require_contract(
 
     let mut imports_by_mod: HashMap<&str, Vec<ModImportEdge<'_>>> = HashMap::new();
     for imp in &idx.workspace.imports {
-        if cfg.ignore_type_checking && imp.is_type_checking {
+        if (cfg.ignore_type_checking && imp.is_type_checking) || (cfg.ignore_lazy && imp.is_lazy) {
             continue;
         }
         let Some(&file_path) = idx.module_file.get(imp.from_module_id.as_str()) else {
@@ -1135,23 +1150,33 @@ fn eval_require_contract(
         let mut failed_reasons = Vec::new();
         let mut witness = Vec::new();
 
-        if !cfg.require_any.is_empty() {
-            let any_ok = cfg
-                .require_any
+        let active_any: Vec<(&String, &ContractClauseValue)> = cfg
+            .require_any
+            .iter()
+            .filter(|(c, v)| !is_disabled_bool_clause(c, v))
+            .collect();
+        if !active_any.is_empty() {
+            let any_ok = active_any
                 .iter()
                 .any(|(clause, val)| ctx.check_clause(snippets, sym, clause, val).0);
             if !any_ok {
                 let parts: Vec<String> =
-                    cfg.require_any.keys().map(|k| format!("{k}=...")).collect();
+                    active_any.iter().map(|(k, _)| format!("{k}=...")).collect();
                 failed_reasons.push(format!("missing required any-of: {}", parts.join(", ")));
             }
         }
         for (clause, val) in &cfg.require_all {
+            if is_disabled_bool_clause(clause, val) {
+                continue;
+            }
             if !ctx.check_clause(snippets, sym, clause, val).0 {
                 failed_reasons.push(format!("missing required {clause}"));
             }
         }
         for (clause, val) in &cfg.forbid {
+            if is_disabled_bool_clause(clause, val) {
+                continue;
+            }
             let (matched, hops) = ctx.check_clause(snippets, sym, clause, val);
             if matched {
                 failed_reasons.push(format!("violated forbidden {clause}"));
@@ -1386,6 +1411,16 @@ fn eval_dead_symbols_in_memory<'a>(
     let include_kinds: BTreeSet<&str> = cfg.include_kinds.iter().map(String::as_str).collect();
     let mut diagnostics = Vec::new();
     for (fpath, sym) in ordered_syms {
+        if !cfg.in_modules.is_empty()
+            && !match_any(sym.module_id.as_str(), &cfg.in_modules, match_module)
+        {
+            continue;
+        }
+        if !cfg.exclude_modules.is_empty()
+            && match_any(sym.module_id.as_str(), &cfg.exclude_modules, match_module)
+        {
+            continue;
+        }
         if !include_kinds.contains(sym.kind.as_str()) {
             continue;
         }

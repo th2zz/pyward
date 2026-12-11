@@ -143,11 +143,14 @@ pub struct RequireContractConfig {
     pub require_all: BTreeMap<String, ContractClauseValue>,
     pub forbid: BTreeMap<String, ContractClauseValue>,
     pub ignore_type_checking: bool,
+    pub ignore_lazy: bool,
 }
 
 /// Normalized configuration for `dead_symbols`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeadSymbolsConfig {
+    pub in_modules: Vec<String>,
+    pub exclude_modules: Vec<String>,
     pub entrypoints: BTreeMap<String, Vec<String>>,
     pub entrypoint_packs: Vec<String>,
     pub include_kinds: Vec<String>,
@@ -236,7 +239,7 @@ pub fn preset_capabilities_json() -> JsonValue {
         "require_contract": {
             "summary": "Enforce semantic contracts on symbols selected by `where`.",
             "required": ["where", "one of: require_any | require_all | forbid"],
-            "optional": ["ignore_type_checking", "suggest"],
+            "optional": ["ignore_type_checking", "ignore_lazy", "suggest"],
             "where_keys": CONTRACT_WHERE_KEYS,
             "clause_keys": CONTRACT_CLAUSE_KEYS,
         },
@@ -244,6 +247,8 @@ pub fn preset_capabilities_json() -> JsonValue {
             "summary": "Find symbols unreachable from entry points with dynamic-escape confidence.",
             "required": [],
             "optional": [
+                "in_modules",
+                "exclude_modules",
                 "entrypoints",
                 "entrypoint_packs",
                 "include_kinds",
@@ -344,9 +349,12 @@ fn allowed_keys_for_preset(preset: &str) -> Option<&'static [&'static str]> {
             "require_all",
             "forbid",
             "ignore_type_checking",
+            "ignore_lazy",
             "suggest",
         ]),
         "dead_symbols" => Some(&[
+            "in_modules",
+            "exclude_modules",
             "entrypoints",
             "entrypoint_packs",
             "include_kinds",
@@ -1106,12 +1114,17 @@ fn normalize_preset_config(
                 Some(v) => as_bool(v, "ignore_type_checking", rule_id)?,
                 None => true,
             };
+            let ignore_lazy = match cfg.get("ignore_lazy") {
+                Some(v) => as_bool(v, "ignore_lazy", rule_id)?,
+                None => false,
+            };
             Ok(PresetConfig::RequireContract(RequireContractConfig {
                 where_filter,
                 require_any,
                 require_all,
                 forbid,
                 ignore_type_checking,
+                ignore_lazy,
             }))
         }
         "dead_symbols" => {
@@ -1165,6 +1178,14 @@ fn normalize_preset_config(
             };
 
             Ok(PresetConfig::DeadSymbols(DeadSymbolsConfig {
+                in_modules: match cfg.get("in_modules") {
+                    Some(v) => as_str_list(v, "in_modules", rule_id)?,
+                    None => Vec::new(),
+                },
+                exclude_modules: match cfg.get("exclude_modules") {
+                    Some(v) => as_str_list(v, "exclude_modules", rule_id)?,
+                    None => Vec::new(),
+                },
                 entrypoints: ep_norm,
                 entrypoint_packs: match cfg.get("entrypoint_packs") {
                     Some(v) => as_str_list(v, "entrypoint_packs", rule_id)?,

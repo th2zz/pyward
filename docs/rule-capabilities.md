@@ -65,11 +65,12 @@ Enforces semantic contracts on symbols matching `where:` using `require_any:`, `
   - `require_typed_params` (bool)
   - `require_return_annotation` (bool)
   - `max_lines` (int >= 1)
-- **Optional:** `ignore_type_checking` (bool, default `true`), `suggest` (str)
+- **Optional:** `ignore_type_checking` (bool, default `true`), `ignore_lazy` (bool, default `false`), `suggest` (str)
 
 ### 6. `dead_symbols`
-Finds symbols unreachable from declared entry points and downgrades confidence when `dynamic_escapes` exist.
+Finds symbols unreachable from declared entry points and downgrades confidence when `dynamic_escapes` exist. Reachability still traces across tests and external callers even when diagnostic reporting is scoped with `in_modules` / `exclude_modules`.
 - **Optional:**
+  - `in_modules` / `exclude_modules` (module globs scoping reported diagnostics)
   - `entrypoints`: `{modules: [...], symbols: [...], decorators: [...]}`
   - `entrypoint_packs`: list (e.g. `["fastapi", "pytest", "pydantic", "cli-main", "pyproject-scripts"]`)
   - `include_kinds` (default `["function", "async_function", "class", "method"]`)

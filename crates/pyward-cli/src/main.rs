@@ -5,7 +5,8 @@ use std::process::ExitCode;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use pyward_core::diagnostics::{format_json, format_sarif, format_text};
-use pyward_core::diffing::filter_diff_diagnostics;
+use pyward_core::diffing::filter_diff_diagnostics_with_excludes;
+use pyward_core::discovery::suggest_source_root_hint;
 use pyward_core::engine::evaluate_rules;
 use pyward_core::entrypoints::populate_entrypoints;
 use pyward_core::error::PywardError;
@@ -86,6 +87,9 @@ struct CheckArgs {
     /// Explicit source root directory relative to project root (repeatable).
     #[arg(long = "source-root", value_name = "PATH")]
     source_roots: Vec<PathBuf>,
+    /// Glob pattern of relative files or directories to exclude (repeatable).
+    #[arg(long = "exclude", value_name = "GLOB")]
+    excludes: Vec<String>,
     /// Ignore cached file facts and perform a full re-parse and re-link.
     #[arg(long)]
     rebuild: bool,
@@ -127,6 +131,9 @@ struct FactsArgs {
     /// Explicit source root directory relative to project root (repeatable).
     #[arg(long = "source-root", value_name = "PATH")]
     source_roots: Vec<PathBuf>,
+    /// Glob pattern of relative files or directories to exclude (repeatable).
+    #[arg(long = "exclude", value_name = "GLOB")]
+    excludes: Vec<String>,
     /// Ignore cached file facts and perform a full re-parse and re-link.
     #[arg(long)]
     rebuild: bool,
@@ -183,13 +190,23 @@ fn run_facts(args: &FactsArgs) -> i32 {
         Some(&args.source_roots)
     };
 
-    let mut stats = match store.index(&root, source_roots_slice, args.rebuild) {
+    let mut stats = match store.index_with_options(
+        &root,
+        source_roots_slice,
+        IndexOptions::full(args.rebuild).with_excludes(args.excludes.clone()),
+    ) {
         Ok(stats) => stats,
         Err(exc) => {
             eprintln!("error: {exc}");
             return 2;
         }
     };
+    if args.source_roots.is_empty()
+        && let Some(ws) = store.workspace()
+        && let Some(hint) = suggest_source_root_hint(&root, ws)
+    {
+        eprintln!("hint: {hint}");
+    }
 
     if let Err(exc) = populate_entrypoints(&mut store, &root, None) {
         eprintln!("error: {exc}");
@@ -375,7 +392,7 @@ fn run_check(args: &CheckArgs) -> i32 {
     let stats = match store.index_with_options(
         &root,
         source_roots_slice,
-        IndexOptions::in_memory(args.rebuild),
+        IndexOptions::in_memory(args.rebuild).with_excludes(args.excludes.clone()),
     ) {
         Ok(stats) => stats,
         Err(exc) => {
@@ -385,6 +402,12 @@ fn run_check(args: &CheckArgs) -> i32 {
     };
     for err in &stats.parse_errors {
         eprintln!("warning: {err}");
+    }
+    if args.source_roots.is_empty()
+        && let Some(ws) = store.workspace()
+        && let Some(hint) = suggest_source_root_hint(&root, ws)
+    {
+        eprintln!("hint: {hint}");
     }
 
     let mut diagnostics = match evaluate_rules(&mut store, &root, &loaded_rules) {
@@ -400,12 +423,13 @@ fn run_check(args: &CheckArgs) -> i32 {
     };
 
     if let Some(ref base_ref) = args.diff {
-        diagnostics = match filter_diff_diagnostics(
+        diagnostics = match filter_diff_diagnostics_with_excludes(
             &root,
             base_ref,
             &loaded_rules,
             diagnostics,
             source_roots_slice,
+            &args.excludes,
         ) {
             Ok(diags) => diags,
             Err(exc) => {
