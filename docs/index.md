@@ -2,7 +2,7 @@
 
 **Customizable cross-file guardrails for Python — turn code-review comments and architecture conventions into deterministic CI checks.**
 
-Write rules in YAML alongside BDD-style `pass`/`fail` behavioral fixtures (`pyward test-rules`), verify them deterministically across files, imports, and module boundaries, and enforce them across local coding-agent loops, pre-commit, and CI (`pyward check --diff`)—with inline bypasses disabled by default. On PyPI, **`pyward-rs`** is the package name and **`pyward`** is the CLI command.
+Write rules in YAML alongside BDD-style `pass`/`fail` behavioral fixtures (`pyward test-rules`), verify them deterministically across files, imports, and module boundaries, and enforce them across local coding-agent loops, pre-commit, and CI (`pyward check --diff`)—with inline bypasses disabled by default.
 
 [Try the example](quickstart.md){ .md-button .md-button--primary }
 [View on GitHub](https://github.com/th2zz/pyward){ .md-button }
@@ -107,6 +107,31 @@ Adding `timeout=5.0` fixes the violation (`pyward: 0 violations found.`). Add `p
 - **Behavioral & structural invariants:** Enforce auth dependencies on mutating FastAPI routes, require `@dataclass(kw_only=True)`, and enforce typed signatures or line budgets (`require_contract`).
 - **Entry-point-aware dead code:** Catch orphaned symbols introduced by refactors on PR diffs while factoring in FastAPI/pytest/Pydantic/CLI roots and `dynamic_escapes` confidence (`dead_symbols`).
 - **Anti-cheating & agent feedback:** Inline `# pyward: ignore[...]` comments are rejected by default (`allow_inline_ignore: false`), and diagnostics emit structured JSON (`--format json`) and SARIF 2.1.0 (`--format sarif`) for CI and coding agents.
+
+=== "Layer boundary (`forbid_import_path`)"
+
+    ```yaml
+    rules:
+      - id: no-routers-from-controllers
+        kind: forbid_import_path
+        from: ["src.controllers.**"]
+        to: ["src.routers.**"]
+        message: "Controllers must not import routers, even through helpers."
+    ```
+
+=== "Auth contract (`require_contract`)"
+
+    ```yaml
+    rules:
+      - id: mutating-routes-require-auth
+        kind: require_contract
+        where:
+          decorated_with: ["router.post", "router.put", "router.delete"]
+        require_any:
+          has_parameter_annotation: ["app.auth:CurrentUser"]
+          calls: ["app.auth:require_permission"]
+        message: "Mutating route must declare CurrentUser or call require_permission()."
+    ```
 
 ---
 

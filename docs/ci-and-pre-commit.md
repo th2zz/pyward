@@ -208,3 +208,13 @@ In a software-factory workflow, prose instructions (`AGENTS.md`, `CLAUDE.md`, PR
 2. **Author BDD-style behavioral specs:** Express each requirement alongside `tests.pass` and `tests.fail` scenarios (or companion `*_test.yaml` files) and verify them with `pyward test-rules --json` before scanning code.
 3. **Verify edits with structured feedback:** Run `pyward check . --format json` (or `--diff origin/main --format json`) in the agent's verification loop. Each failure includes `primary_location`, ordered `witness_path` hops, confidence/uncertainty metadata, and `suggested_fix`.
 4. **Prevent agent self-silencing:** Inline suppressions (`# pyward: ignore[rule-id] -- <reason>`) are **blocked by default** (`allow_inline_ignore: false`). An agent cannot bypass a guardrail unless a maintainer explicitly sets `allow_inline_ignore: true` on that rule and requires a written `-- <reason>`.
+
+Add a short block like this to your repository's `AGENTS.md` or `CLAUDE.md` so agents treat `pyward` as a hard local gate:
+
+```markdown
+## Architectural & Semantic Guardrails (`pyward`)
+Before finishing any Python or rule change:
+1. Run `uvx --from pyward-rs==0.3.0 pyward test-rules` if `.pyward/rules/` changed.
+2. Run `uvx --from pyward-rs==0.3.0 pyward check . --diff origin/main --format json`.
+3. Fix every reported violation using its `witness_path` and `suggested_fix`. Never add `# pyward: ignore[...]` comments.
+```
