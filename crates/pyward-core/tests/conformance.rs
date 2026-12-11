@@ -12,7 +12,7 @@ use pyward_core::entrypoints::populate_entrypoints;
 use pyward_core::extractor::extract_file_facts;
 use pyward_core::rule_tester::run_rule_tests;
 use pyward_core::rules::load_rules;
-use pyward_core::store::FactStore;
+use pyward_core::store::{FactStore, IndexOptions};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -705,4 +705,126 @@ tests:
 
     assert!(load_rules(&dir.path().join("bad_expect_line.yaml"), true).is_err());
     assert!(load_rules(&dir.path().join("bad_expect_file.yaml"), true).is_err());
+}
+
+#[test]
+fn lazy_tier1_and_auto_materialized_tier2_parity() {
+    let dir = TempDir::new().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("app/__init__.py", ""),
+            ("app/db.py", "def query_db():\n    return []\n"),
+            (
+                "app/routes.py",
+                "from app.db import query_db\n\nclass App:\n    def get(self, p):\n        return lambda fn: fn\n\napp = App()\n\n@app.get('/items')\ndef list_items():\n    return query_db()\n\ndef unused_fn():\n    return 1\n",
+            ),
+            (
+                "tier1_rules.yaml",
+                r"
+rules:
+  - id: no-routes-to-db
+    kind: forbid_import_path
+    from: [app.routes]
+    to: [app.db]
+    message: Keep db out of routes.
+  - id: restrict-db
+    kind: restrict_import
+    targets: [app.db]
+    allow_in: [app.repo.**]
+    mode: direct
+    message: Only repo can import db.
+  - id: no-query-call
+    kind: forbid_usage
+    targets: [app.db:query_db]
+    kinds: [call]
+    message: Do not call query_db.
+  - id: query-contract
+    kind: call_contract
+    targets: [app.db:query_db]
+    min_args: 1
+    message: query_db expects an arg.
+  - id: require-ret
+    kind: require_contract
+    where:
+      in_modules: [app.routes]
+      symbol_kind: [function]
+      name_matches: [list_items]
+    require_all:
+      require_return_annotation: true
+    message: Route must declare return type.
+  - id: dead-code
+    kind: dead_symbols
+    entrypoint_packs: [fastapi]
+    include_kinds: [function]
+    message: Unused symbol.
+",
+            ),
+            (
+                "tier2_rules.yaml",
+                r"
+rules:
+  - id: sql-entrypoints
+    message: Found fastapi entrypoint via SQL.
+    query: |
+      SELECT m.file_path AS file, s.line AS line, s.col AS col, e.symbol_id AS symbol
+      FROM entrypoints e
+      JOIN symbols s ON s.id = e.symbol_id
+      JOIN modules m ON m.id = s.module_id
+      WHERE e.pack = 'fastapi'
+      ORDER BY s.line
+",
+            ),
+            (
+                "tier2_write.yaml",
+                "id: write-attempt\nmessage: nope\nquery: DELETE FROM modules\n",
+            ),
+        ],
+    );
+
+    let tier1 = load_rules(&dir.path().join("tier1_rules.yaml"), false).unwrap();
+    let tier2 = load_rules(&dir.path().join("tier2_rules.yaml"), false).unwrap();
+    let tier2_write = load_rules(&dir.path().join("tier2_write.yaml"), false).unwrap();
+
+    let mut store = FactStore::open(":memory:").unwrap();
+    store
+        .index_with_options(dir.path(), None, IndexOptions::in_memory(false))
+        .unwrap();
+
+    let t1_diags = evaluate_rules(&mut store, dir.path(), &tier1).unwrap();
+    let t1_ids: Vec<&str> = t1_diags.iter().map(|d| d.rule_id.as_str()).collect();
+    assert!(t1_ids.contains(&"no-routes-to-db"));
+    assert!(t1_ids.contains(&"restrict-db"));
+    assert!(t1_ids.contains(&"no-query-call"));
+    assert!(t1_ids.contains(&"query-contract"));
+    assert!(t1_ids.contains(&"require-ret"));
+    assert!(t1_ids.contains(&"dead-code"));
+    assert!(
+        t1_diags
+            .iter()
+            .filter(|d| d.rule_id == "dead-code")
+            .all(|d| d.primary_location.symbol.as_deref() == Some("app.routes:unused_fn")),
+        "expected only unused_fn flagged by dead-code: {t1_diags:?}"
+    );
+
+    // SQLite fact tables should still be empty before any Tier 2 SQL runs.
+    let (_, mod_count_before) = store.query("SELECT COUNT(*) FROM modules;").unwrap();
+    assert_eq!(mod_count_before[0][0], Value::from(0));
+
+    // Tier 2 evaluation should automatically materialize Schema v2 tables + entrypoints.
+    let t2_diags = evaluate_rules(&mut store, dir.path(), &tier2).unwrap();
+    assert_eq!(
+        t2_diags.len(),
+        1,
+        "expected 1 fastapi entrypoint: {t2_diags:?}"
+    );
+    assert_eq!(
+        t2_diags[0].primary_location.symbol.as_deref(),
+        Some("app.routes:list_items")
+    );
+
+    let (_, mod_count_after) = store.query("SELECT COUNT(*) FROM modules;").unwrap();
+    assert_eq!(mod_count_after[0][0], Value::from(3));
+
+    assert!(evaluate_rules(&mut store, dir.path(), &tier2_write).is_err());
 }

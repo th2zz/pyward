@@ -9,6 +9,10 @@ use crate::diagnostics::{Diagnostic, Location, UncertaintyNote, WitnessHop};
 use crate::entrypoints::{BUILTIN_PACKS, populate_entrypoints};
 use crate::error::PywardError;
 use crate::globmatch::{fnmatch_case, match_any, match_module, match_symbol};
+use crate::models::{
+    EntrypointMap, RawSymbol, ResolvedDecorator, ResolvedInherit, ResolvedParameter, ResolvedRef,
+    ResolvedWorkspace,
+};
 use crate::rules::{
     CallContractConfig, ContractClauseValue, DeadSymbolsConfig, ForbidImportPathConfig,
     ForbidUsageConfig, PresetConfig, RequireContractConfig, RestrictImportConfig, RuleSpec,
@@ -40,17 +44,8 @@ fn val_usize(v: &Value, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-fn val_bool(v: &Value) -> bool {
-    match v {
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_i64().is_some_and(|i| i != 0),
-        _ => false,
-    }
-}
-
-type ImportHop = (String, String, String, usize, usize);
-type ImportPath = Vec<ImportHop>;
-type ModImportEdge = (String, bool, String, usize, usize);
+type ImportHop<'a> = (&'a str, &'a str, &'a str, usize, usize);
+type ModImportEdge<'a> = (&'a str, bool, &'a str, usize, usize);
 
 struct SnippetReader<'a> {
     root: &'a Path,
@@ -81,6 +76,37 @@ impl<'a> SnippetReader<'a> {
     }
 }
 
+struct EvalIndex<'a> {
+    workspace: &'a ResolvedWorkspace,
+    module_file: HashMap<&'a str, &'a str>,
+    sorted_module_ids: Vec<&'a str>,
+    symbol_by_id: HashMap<&'a str, &'a RawSymbol>,
+}
+
+impl<'a> EvalIndex<'a> {
+    fn new(workspace: &'a ResolvedWorkspace) -> Self {
+        let mut module_file = HashMap::with_capacity(workspace.modules.len());
+        let mut sorted_module_ids = Vec::with_capacity(workspace.modules.len());
+        for m in &workspace.modules {
+            module_file.insert(m.module_id.as_str(), m.file_path.as_str());
+            sorted_module_ids.push(m.module_id.as_str());
+        }
+        sorted_module_ids.sort_unstable();
+
+        let mut symbol_by_id = HashMap::with_capacity(workspace.symbols.len());
+        for s in &workspace.symbols {
+            symbol_by_id.insert(s.id.as_str(), s);
+        }
+
+        Self {
+            workspace,
+            module_file,
+            sorted_module_ids,
+            symbol_by_id,
+        }
+    }
+}
+
 fn decorator_matches(
     decorator_expr: &str,
     root_name: &str,
@@ -105,91 +131,76 @@ fn decorator_matches(
     false
 }
 
-fn build_import_hops(
-    snippets: &mut SnippetReader<'_>,
-    path: &[(String, String, String, usize, usize)],
-) -> Vec<WitnessHop> {
+fn build_import_hops(snippets: &mut SnippetReader<'_>, path: &[ImportHop<'_>]) -> Vec<WitnessHop> {
     path.iter()
         .enumerate()
-        .map(|(idx, (hf, ht, hfile, hline, hcol))| WitnessHop {
+        .map(|(idx, &(hf, ht, hfile, hline, hcol))| WitnessHop {
             hop: idx + 1,
             kind: "import".to_owned(),
-            from_module: hf.clone(),
-            to_module: ht.clone(),
-            file: hfile.clone(),
-            line: *hline,
-            col: *hcol,
-            snippet: snippets.line(hfile, *hline),
+            from_module: hf.to_owned(),
+            to_module: ht.to_owned(),
+            file: hfile.to_owned(),
+            line: hline,
+            col: hcol,
+            snippet: snippets.line(hfile, hline),
         })
         .collect()
 }
 
 fn eval_forbid_import_path(
-    store: &FactStore,
+    idx: &EvalIndex<'_>,
     snippets: &mut SnippetReader<'_>,
     rule: &RuleSpec,
     cfg: &ForbidImportPathConfig,
-) -> Result<Vec<Diagnostic>, PywardError> {
-    let (_, mod_rows) = store.query("SELECT id, file_path FROM modules ORDER BY id;")?;
-    let all_modules: Vec<String> = mod_rows.iter().filter_map(|r| val_str(&r[0])).collect();
+) -> Vec<Diagnostic> {
+    let mut edges: Vec<(&str, &str, &str, usize, usize)> = idx
+        .workspace
+        .imports
+        .iter()
+        .filter(|imp| {
+            imp.is_internal
+                && (!cfg.ignore_type_checking || !imp.is_type_checking)
+                && (!cfg.ignore_lazy || !imp.is_lazy)
+        })
+        .filter_map(|imp| {
+            let file_path = idx.module_file.get(imp.from_module_id.as_str()).copied()?;
+            Some((
+                imp.from_module_id.as_str(),
+                imp.to_module_id.as_str(),
+                file_path,
+                imp.line,
+                imp.col,
+            ))
+        })
+        .collect();
+    edges.sort_unstable();
 
-    let mut where_clauses = vec!["i.is_internal = 1"];
-    if cfg.ignore_type_checking {
-        where_clauses.push("i.is_type_checking = 0");
-    }
-    if cfg.ignore_lazy {
-        where_clauses.push("i.is_lazy = 0");
-    }
-
-    let sql = format!(
-        "SELECT i.from_module_id, i.to_module_id, m.file_path, i.line, i.col \
-         FROM imports i \
-         JOIN modules m ON m.id = i.from_module_id \
-         WHERE {} \
-         ORDER BY i.from_module_id, i.to_module_id, i.line, i.col;",
-        where_clauses.join(" AND ")
-    );
-    let (_, edge_rows) = store.query(&sql)?;
-
-    let mut adj: HashMap<String, Vec<(String, String, usize, usize)>> = HashMap::new();
-    for r in edge_rows {
-        let from_mod = val_str(&r[0]).unwrap_or_default();
-        let to_mod = val_str(&r[1]).unwrap_or_default();
-        let file_path = val_str(&r[2]).unwrap_or_default();
-        let line = val_usize(&r[3], 1);
-        let col = val_usize(&r[4], 1);
+    let mut adj: HashMap<&str, Vec<(&str, &str, usize, usize)>> = HashMap::new();
+    for (from_mod, to_mod, file_path, line, col) in edges {
         adj.entry(from_mod)
             .or_default()
             .push((to_mod, file_path, line, col));
     }
 
     let mut diagnostics = Vec::new();
-    let start_modules: Vec<String> = all_modules
-        .into_iter()
-        .filter(|m| match_any(m, &cfg.from_modules, match_module))
-        .collect();
-
-    for start_mod in start_modules {
+    for &start_mod in &idx.sorted_module_ids {
+        if !match_any(start_mod, &cfg.from_modules, match_module) {
+            continue;
+        }
         let mut visited = BTreeSet::new();
-        visited.insert(start_mod.clone());
-        let mut queue: VecDeque<(String, ImportPath)> = VecDeque::new();
-        queue.push_back((start_mod.clone(), Vec::new()));
+        visited.insert(start_mod);
+        let mut queue: VecDeque<(&str, Vec<ImportHop<'_>>)> = VecDeque::new();
+        queue.push_back((start_mod, Vec::new()));
         let mut reported_targets = BTreeSet::new();
 
         while let Some((cur_mod, path)) = queue.pop_front() {
-            if let Some(neighbors) = adj.get(&cur_mod) {
-                for (to_mod, file_path, line, col) in neighbors {
+            if let Some(neighbors) = adj.get(cur_mod) {
+                for &(to_mod, file_path, line, col) in neighbors {
                     let mut new_path = path.clone();
-                    new_path.push((
-                        cur_mod.clone(),
-                        to_mod.clone(),
-                        file_path.clone(),
-                        *line,
-                        *col,
-                    ));
+                    new_path.push((cur_mod, to_mod, file_path, line, col));
                     if match_any(to_mod, &cfg.to_modules, match_module) {
-                        if reported_targets.insert(to_mod.clone()) {
-                            let first = &new_path[0];
+                        if reported_targets.insert(to_mod) {
+                            let first = new_path[0];
                             let hops = build_import_hops(snippets, &new_path);
                             diagnostics.push(Diagnostic {
                                 rule_id: rule.id.clone(),
@@ -197,10 +208,10 @@ fn eval_forbid_import_path(
                                 confidence: "high".to_owned(),
                                 message: rule.message.clone(),
                                 primary_location: Location {
-                                    file: first.2.clone(),
+                                    file: first.2.to_owned(),
                                     line: first.3,
                                     col: first.4,
-                                    symbol: Some(start_mod.clone()),
+                                    symbol: Some(start_mod.to_owned()),
                                 },
                                 witness_path: hops,
                                 uncertainty: Vec::new(),
@@ -209,15 +220,15 @@ fn eval_forbid_import_path(
                         }
                         continue;
                     }
-                    if visited.insert(to_mod.clone()) {
-                        queue.push_back((to_mod.clone(), new_path));
+                    if visited.insert(to_mod) {
+                        queue.push_back((to_mod, new_path));
                     }
                 }
             }
         }
     }
 
-    Ok(diagnostics)
+    diagnostics
 }
 
 fn import_matches_targets(
@@ -280,151 +291,109 @@ fn import_is_allowed_symbol(
 }
 
 fn eval_restrict_import(
-    store: &FactStore,
+    idx: &EvalIndex<'_>,
     snippets: &mut SnippetReader<'_>,
     rule: &RuleSpec,
     cfg: &RestrictImportConfig,
-) -> Result<Vec<Diagnostic>, PywardError> {
-    let mut where_clauses = Vec::new();
-    if cfg.ignore_type_checking {
-        where_clauses.push("i.is_type_checking = 0");
-    }
-    if cfg.ignore_lazy {
-        where_clauses.push("i.is_lazy = 0");
-    }
-    let where_sql = if where_clauses.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", where_clauses.join(" AND "))
-    };
+) -> Vec<Diagnostic> {
+    let mut edges: Vec<(&str, usize, usize, &crate::models::ResolvedImport)> = idx
+        .workspace
+        .imports
+        .iter()
+        .filter(|imp| {
+            (!cfg.ignore_type_checking || !imp.is_type_checking)
+                && (!cfg.ignore_lazy || !imp.is_lazy)
+        })
+        .filter_map(|imp| {
+            let f_path = idx.module_file.get(imp.from_module_id.as_str()).copied()?;
+            Some((f_path, imp.line, imp.col, imp))
+        })
+        .collect();
+    edges.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
 
-    let sql = format!(
-        "SELECT i.from_module_id, i.to_module_id, i.imported_name, i.target_symbol_id, \
-                i.is_internal, m.file_path, i.line, i.col \
-         FROM imports i \
-         JOIN modules m ON m.id = i.from_module_id \
-         {where_sql} \
-         ORDER BY m.file_path, i.line, i.col;"
-    );
-    let (_, edge_rows) = store.query(&sql)?;
     let mut diagnostics = Vec::new();
 
     if cfg.mode == "direct" {
-        for r in edge_rows {
-            let f_mod = val_str(&r[0]).unwrap_or_default();
-            if match_any(&f_mod, &cfg.allow_in, match_module) {
+        for (f_path, line_no, col_no, imp) in edges {
+            let f_mod = imp.from_module_id.as_str();
+            if match_any(f_mod, &cfg.allow_in, match_module) {
                 continue;
             }
-            let t_mod = val_str(&r[1]).unwrap_or_default();
-            let i_name = val_str(&r[2]);
-            let t_sym = val_str(&r[3]);
-            if !import_matches_targets(&t_mod, i_name.as_deref(), t_sym.as_deref(), &cfg.targets) {
+            let t_mod = imp.to_module_id.as_str();
+            let i_name = imp.imported_name.as_deref();
+            let t_sym = imp.target_symbol_id.as_deref();
+            if !import_matches_targets(t_mod, i_name, t_sym, &cfg.targets) {
                 continue;
             }
-            if import_is_allowed_symbol(
-                &t_mod,
-                i_name.as_deref(),
-                t_sym.as_deref(),
-                &cfg.allow_symbols,
-            ) {
+            if import_is_allowed_symbol(t_mod, i_name, t_sym, &cfg.allow_symbols) {
                 continue;
             }
 
-            let f_path = val_str(&r[5]).unwrap_or_default();
-            let line_no = val_usize(&r[6], 1);
-            let col_no = val_usize(&r[7], 1);
             diagnostics.push(Diagnostic {
                 rule_id: rule.id.clone(),
                 severity: rule.severity.clone(),
                 confidence: "high".to_owned(),
                 message: rule.message.clone(),
                 primary_location: Location {
-                    file: f_path.clone(),
+                    file: f_path.to_owned(),
                     line: line_no,
                     col: col_no,
-                    symbol: Some(f_mod.clone()),
+                    symbol: Some(f_mod.to_owned()),
                 },
                 witness_path: vec![WitnessHop {
                     hop: 1,
                     kind: "import".to_owned(),
-                    from_module: f_mod,
-                    to_module: t_mod,
-                    file: f_path.clone(),
+                    from_module: f_mod.to_owned(),
+                    to_module: t_mod.to_owned(),
+                    file: f_path.to_owned(),
                     line: line_no,
                     col: col_no,
-                    snippet: snippets.line(&f_path, line_no),
+                    snippet: snippets.line(f_path, line_no),
                 }],
                 uncertainty: Vec::new(),
                 suggested_fix: rule.suggest.clone(),
             });
         }
-        return Ok(diagnostics);
+        return diagnostics;
     }
 
     // Transitive mode: walk internal imports without crossing into `allow_in`.
-    let (_, mod_rows) = store.query("SELECT id FROM modules ORDER BY id;")?;
-    let all_modules: Vec<String> = mod_rows.iter().filter_map(|r| val_str(&r[0])).collect();
-
-    #[expect(
-        clippy::type_complexity,
-        reason = "adjacency edge tuple avoids a single-use helper struct"
-    )]
-    let mut adj: HashMap<
-        String,
-        Vec<(
-            String,
-            Option<String>,
-            Option<String>,
-            bool,
-            String,
-            usize,
-            usize,
-        )>,
-    > = HashMap::new();
-    for r in edge_rows {
-        let from_mod = val_str(&r[0]).unwrap_or_default();
-        adj.entry(from_mod).or_default().push((
-            val_str(&r[1]).unwrap_or_default(),
-            val_str(&r[2]),
-            val_str(&r[3]),
-            val_bool(&r[4]),
-            val_str(&r[5]).unwrap_or_default(),
-            val_usize(&r[6], 1),
-            val_usize(&r[7], 1),
-        ));
+    let mut adj: HashMap<&str, Vec<(&str, &crate::models::ResolvedImport)>> = HashMap::new();
+    for (f_path, _, _, imp) in edges {
+        adj.entry(imp.from_module_id.as_str())
+            .or_default()
+            .push((f_path, imp));
     }
 
-    for start_mod in all_modules {
-        if match_any(&start_mod, &cfg.allow_in, match_module) {
+    for &start_mod in &idx.sorted_module_ids {
+        if match_any(start_mod, &cfg.allow_in, match_module) {
             continue;
         }
         let mut visited = BTreeSet::new();
-        visited.insert(start_mod.clone());
-        let mut queue: VecDeque<(String, ImportPath)> = VecDeque::new();
-        queue.push_back((start_mod.clone(), Vec::new()));
-        let mut reported: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+        visited.insert(start_mod);
+        let mut queue: VecDeque<(&str, Vec<ImportHop<'_>>)> = VecDeque::new();
+        queue.push_back((start_mod, Vec::new()));
+        let mut reported: BTreeSet<(&str, Option<&str>)> = BTreeSet::new();
 
         while let Some((cur_mod, path)) = queue.pop_front() {
-            if let Some(edges) = adj.get(&cur_mod) {
-                for (to_mod, imp_name, target_sym, is_int, fpath, line, col) in edges {
+            if let Some(mod_edges) = adj.get(cur_mod) {
+                for &(fpath, imp) in mod_edges {
+                    let to_mod = imp.to_module_id.as_str();
+                    let imp_name = imp.imported_name.as_deref();
+                    let target_sym = imp.target_symbol_id.as_deref();
                     let mut new_path = path.clone();
-                    new_path.push((cur_mod.clone(), to_mod.clone(), fpath.clone(), *line, *col));
-                    if import_matches_targets(
-                        to_mod,
-                        imp_name.as_deref(),
-                        target_sym.as_deref(),
-                        &cfg.targets,
-                    ) {
+                    new_path.push((cur_mod, to_mod, fpath, imp.line, imp.col));
+                    if import_matches_targets(to_mod, imp_name, target_sym, &cfg.targets) {
                         if import_is_allowed_symbol(
                             to_mod,
-                            imp_name.as_deref(),
-                            target_sym.as_deref(),
+                            imp_name,
+                            target_sym,
                             &cfg.allow_symbols,
                         ) {
                             continue;
                         }
-                        if reported.insert((to_mod.clone(), imp_name.clone())) {
-                            let first = &new_path[0];
+                        if reported.insert((to_mod, imp_name)) {
+                            let first = new_path[0];
                             let hops = build_import_hops(snippets, &new_path);
                             diagnostics.push(Diagnostic {
                                 rule_id: rule.id.clone(),
@@ -432,10 +401,10 @@ fn eval_restrict_import(
                                 confidence: "high".to_owned(),
                                 message: rule.message.clone(),
                                 primary_location: Location {
-                                    file: first.2.clone(),
+                                    file: first.2.to_owned(),
                                     line: first.3,
                                     col: first.4,
-                                    symbol: Some(start_mod.clone()),
+                                    symbol: Some(start_mod.to_owned()),
                                 },
                                 witness_path: hops,
                                 uncertainty: Vec::new(),
@@ -444,64 +413,63 @@ fn eval_restrict_import(
                         }
                         continue;
                     }
-                    if *is_int
+                    if imp.is_internal
                         && !match_any(to_mod, &cfg.allow_in, match_module)
-                        && visited.insert(to_mod.clone())
+                        && visited.insert(to_mod)
                     {
-                        queue.push_back((to_mod.clone(), new_path));
+                        queue.push_back((to_mod, new_path));
                     }
                 }
             }
         }
     }
 
-    Ok(diagnostics)
+    diagnostics
 }
 
 fn eval_forbid_usage(
-    store: &FactStore,
+    idx: &EvalIndex<'_>,
     snippets: &mut SnippetReader<'_>,
     rule: &RuleSpec,
     cfg: &ForbidUsageConfig,
-) -> Result<Vec<Diagnostic>, PywardError> {
+) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
-    let mut seen: BTreeSet<(String, usize, usize, String)> = BTreeSet::new();
+    let mut seen: BTreeSet<(&str, usize, usize, &str)> = BTreeSet::new();
 
     if cfg.kinds.iter().any(|k| k == "inherits") {
-        let (_, inh_rows) = store.query(
-            "SELECT s.module_id, inh.class_symbol_id, inh.base_symbol_id, inh.base_expr, \
-                    m.file_path, inh.line, inh.col \
-             FROM inherits inh \
-             JOIN symbols s ON s.id = inh.class_symbol_id \
-             JOIN modules m ON m.id = s.module_id \
-             ORDER BY m.file_path, inh.line, inh.col;",
-        )?;
-        for r in inh_rows {
-            let mod_id = val_str(&r[0]).unwrap_or_default();
+        let mut inh_rows: Vec<(&str, usize, usize, &str, &crate::models::ResolvedInherit)> = idx
+            .workspace
+            .inherits
+            .iter()
+            .filter_map(|inh| {
+                let sym = idx.symbol_by_id.get(inh.class_symbol_id.as_str())?;
+                let f_path = idx.module_file.get(sym.module_id.as_str()).copied()?;
+                Some((f_path, inh.line, inh.col, sym.module_id.as_str(), inh))
+            })
+            .collect();
+        inh_rows.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+
+        for (f_path, line_no, col_no, mod_id, inh) in inh_rows {
             if !cfg.allow_in_modules.is_empty()
-                && match_any(&mod_id, &cfg.allow_in_modules, match_module)
+                && match_any(mod_id, &cfg.allow_in_modules, match_module)
             {
                 continue;
             }
             if !cfg.forbid_in_modules.is_empty()
-                && !match_any(&mod_id, &cfg.forbid_in_modules, match_module)
+                && !match_any(mod_id, &cfg.forbid_in_modules, match_module)
             {
                 continue;
             }
-            let cls_sym = val_str(&r[1]).unwrap_or_default();
-            let base_sym = val_str(&r[2]);
-            let base_expr = val_str(&r[3]).unwrap_or_default();
-            let candidate = base_sym.as_deref().unwrap_or(&base_expr);
+            let base_sym = inh.base_symbol_id.as_deref();
+            let candidate = base_sym.unwrap_or(inh.base_expr.as_str());
             let matched = match_any(candidate, &cfg.target_symbols, match_symbol)
-                || (base_sym.is_none() && match_any(&base_expr, &cfg.target_symbols, match_symbol));
+                || (base_sym.is_none()
+                    && match_any(&inh.base_expr, &cfg.target_symbols, match_symbol));
             if !matched {
                 continue;
             }
 
-            let f_path = val_str(&r[4]).unwrap_or_default();
-            let line_no = val_usize(&r[5], 1);
-            let col_no = val_usize(&r[6], 1);
-            if !seen.insert((f_path.clone(), line_no, col_no, candidate.to_owned())) {
+            if !seen.insert((f_path, line_no, col_no, candidate)) {
                 continue;
             }
             let target_mod = candidate.split(':').next().unwrap_or("").to_owned();
@@ -511,20 +479,20 @@ fn eval_forbid_usage(
                 confidence: "high".to_owned(),
                 message: rule.message.clone(),
                 primary_location: Location {
-                    file: f_path.clone(),
+                    file: f_path.to_owned(),
                     line: line_no,
                     col: col_no,
-                    symbol: Some(cls_sym),
+                    symbol: Some(inh.class_symbol_id.clone()),
                 },
                 witness_path: vec![WitnessHop {
                     hop: 1,
                     kind: "inherits".to_owned(),
-                    from_module: mod_id,
+                    from_module: mod_id.to_owned(),
                     to_module: target_mod,
-                    file: f_path.clone(),
+                    file: f_path.to_owned(),
                     line: line_no,
                     col: col_no,
-                    snippet: snippets.line(&f_path, line_no),
+                    snippet: snippets.line(f_path, line_no),
                 }],
                 uncertainty: Vec::new(),
                 suggested_fix: rule.suggest.clone(),
@@ -532,53 +500,45 @@ fn eval_forbid_usage(
         }
     }
 
-    let ref_kinds: Vec<&str> = cfg
+    let ref_kinds: BTreeSet<&str> = cfg
         .kinds
         .iter()
         .map(String::as_str)
         .filter(|&k| k != "inherits")
         .collect();
     if !ref_kinds.is_empty() {
-        let placeholders = ref_kinds
+        let mut ref_rows: Vec<(&str, usize, usize, &crate::models::ResolvedRef)> = idx
+            .workspace
+            .refs
             .iter()
-            .map(|k| format!("'{k}'"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            "SELECT r.from_module_id, r.from_symbol_id, r.to_symbol_id, r.raw_expr, \
-                    r.ref_kind, m.file_path, r.line, r.col \
-             FROM refs r \
-             JOIN modules m ON m.id = r.from_module_id \
-             WHERE r.ref_kind IN ({placeholders}) \
-             ORDER BY m.file_path, r.line, r.col;"
-        );
-        let (_, rows) = store.query(&sql)?;
-        for r in rows {
-            let mod_id = val_str(&r[0]).unwrap_or_default();
+            .filter(|r| ref_kinds.contains(r.ref_kind.as_str()))
+            .filter_map(|r| {
+                let f_path = idx.module_file.get(r.from_module_id.as_str()).copied()?;
+                Some((f_path, r.line, r.col, r))
+            })
+            .collect();
+        ref_rows.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+
+        for (f_path, line_no, col_no, r) in ref_rows {
+            let mod_id = r.from_module_id.as_str();
             if !cfg.allow_in_modules.is_empty()
-                && match_any(&mod_id, &cfg.allow_in_modules, match_module)
+                && match_any(mod_id, &cfg.allow_in_modules, match_module)
             {
                 continue;
             }
             if !cfg.forbid_in_modules.is_empty()
-                && !match_any(&mod_id, &cfg.forbid_in_modules, match_module)
+                && !match_any(mod_id, &cfg.forbid_in_modules, match_module)
             {
                 continue;
             }
-            let from_sym = val_str(&r[1]).unwrap_or_default();
-            let to_sym = val_str(&r[2]);
-            let raw_expr = val_str(&r[3]).unwrap_or_default();
-            let candidate = to_sym.as_deref().unwrap_or(&raw_expr);
+            let to_sym = r.to_symbol_id.as_deref();
+            let candidate = to_sym.unwrap_or(r.raw_expr.as_str());
             let matched = match_any(candidate, &cfg.target_symbols, match_symbol)
-                || (to_sym.is_none() && match_any(&raw_expr, &cfg.target_symbols, match_symbol));
+                || (to_sym.is_none() && match_any(&r.raw_expr, &cfg.target_symbols, match_symbol));
             if !matched {
                 continue;
             }
-            let ref_kind = val_str(&r[4]).unwrap_or_default();
-            let f_path = val_str(&r[5]).unwrap_or_default();
-            let line_no = val_usize(&r[6], 1);
-            let col_no = val_usize(&r[7], 1);
-            if !seen.insert((f_path.clone(), line_no, col_no, candidate.to_owned())) {
+            if !seen.insert((f_path, line_no, col_no, candidate)) {
                 continue;
             }
             let target_mod = candidate.split(':').next().unwrap_or("").to_owned();
@@ -588,20 +548,20 @@ fn eval_forbid_usage(
                 confidence: "high".to_owned(),
                 message: rule.message.clone(),
                 primary_location: Location {
-                    file: f_path.clone(),
+                    file: f_path.to_owned(),
                     line: line_no,
                     col: col_no,
-                    symbol: Some(from_sym),
+                    symbol: Some(r.from_symbol_id.clone()),
                 },
                 witness_path: vec![WitnessHop {
                     hop: 1,
-                    kind: ref_kind,
-                    from_module: mod_id,
+                    kind: r.ref_kind.clone(),
+                    from_module: mod_id.to_owned(),
                     to_module: target_mod,
-                    file: f_path.clone(),
+                    file: f_path.to_owned(),
                     line: line_no,
                     col: col_no,
-                    snippet: snippets.line(&f_path, line_no),
+                    snippet: snippets.line(f_path, line_no),
                 }],
                 uncertainty: Vec::new(),
                 suggested_fix: rule.suggest.clone(),
@@ -609,7 +569,7 @@ fn eval_forbid_usage(
         }
     }
 
-    Ok(diagnostics)
+    diagnostics
 }
 
 fn format_py_repr(val: &Value) -> String {
@@ -622,19 +582,21 @@ fn format_py_repr(val: &Value) -> String {
 }
 
 fn eval_call_contract(
-    store: &FactStore,
+    idx: &EvalIndex<'_>,
     snippets: &mut SnippetReader<'_>,
     rule: &RuleSpec,
     cfg: &CallContractConfig,
-) -> Result<Vec<Diagnostic>, PywardError> {
-    let (_, rows) = store.query(
-        "SELECT c.from_module_id, c.from_symbol_id, c.to_symbol_id, c.raw_expr, \
-                c.arg_count, c.pos_args_json, c.kwargs_json, c.in_loop, c.in_async, \
-                m.file_path, c.line, c.col \
-         FROM call_sites c \
-         JOIN modules m ON m.id = c.from_module_id \
-         ORDER BY m.file_path, c.line, c.col;",
-    )?;
+) -> Vec<Diagnostic> {
+    let mut rows: Vec<(&str, usize, usize, &crate::models::ResolvedCallSite)> = idx
+        .workspace
+        .call_sites
+        .iter()
+        .filter_map(|cs| {
+            let f_path = idx.module_file.get(cs.from_module_id.as_str()).copied()?;
+            Some((f_path, cs.line, cs.col, cs))
+        })
+        .collect();
+    rows.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
 
     let compiled_regexes: Vec<(&str, Regex)> = cfg
         .forbid_arg_regex
@@ -645,57 +607,48 @@ fn eval_call_contract(
     let forbid_kinds: BTreeSet<&str> = cfg.forbid_arg_kinds.iter().map(String::as_str).collect();
     let mut diagnostics = Vec::new();
 
-    for r in rows {
-        let mod_id = val_str(&r[0]).unwrap_or_default();
+    for (f_path, line_no, col_no, cs) in rows {
+        let mod_id = cs.from_module_id.as_str();
         if !cfg.allow_in_modules.is_empty()
-            && match_any(&mod_id, &cfg.allow_in_modules, match_module)
+            && match_any(mod_id, &cfg.allow_in_modules, match_module)
         {
             continue;
         }
         if !cfg.forbid_in_modules.is_empty()
-            && !match_any(&mod_id, &cfg.forbid_in_modules, match_module)
+            && !match_any(mod_id, &cfg.forbid_in_modules, match_module)
         {
             continue;
         }
-        let from_sym = val_str(&r[1]).unwrap_or_default();
-        let to_sym = val_str(&r[2]);
-        let raw_expr = val_str(&r[3]).unwrap_or_default();
-        let cand = to_sym.as_deref().unwrap_or(&raw_expr);
+        let cand = cs.to_symbol_id.as_deref().unwrap_or(cs.raw_expr.as_str());
         let matched = match_any(cand, &cfg.target_symbols, match_symbol)
             || cfg
                 .target_symbols
                 .iter()
-                .any(|pat| fnmatch_case(&raw_expr, pat));
+                .any(|pat| fnmatch_case(&cs.raw_expr, pat));
         if !matched {
             continue;
         }
 
-        let arg_count = val_usize(&r[4], 0);
-        let pos_args: Vec<Value> = val_str(&r[5])
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        let kwargs: BTreeMap<String, Value> = val_str(&r[6])
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        let in_loop = val_bool(&r[7]);
-        let in_async = val_bool(&r[8]);
+        let pos_args: Vec<Value> = serde_json::from_str(&cs.pos_args_json).unwrap_or_default();
+        let kwargs: BTreeMap<String, Value> =
+            serde_json::from_str(&cs.kwargs_json).unwrap_or_default();
 
         let mut reasons = Vec::new();
-        if cfg.forbid_in_async && in_async {
+        if cfg.forbid_in_async && cs.in_async {
             reasons.push("forbidden inside async function".to_owned());
         }
-        if cfg.forbid_in_loop && in_loop {
+        if cfg.forbid_in_loop && cs.in_loop {
             reasons.push("forbidden inside loop".to_owned());
         }
         if let Some(min_a) = cfg.min_args
-            && arg_count < min_a
+            && cs.arg_count < min_a
         {
-            reasons.push(format!("expected >= {min_a} arg(s), got {arg_count}"));
+            reasons.push(format!("expected >= {min_a} arg(s), got {}", cs.arg_count));
         }
         if let Some(max_a) = cfg.max_args
-            && arg_count > max_a
+            && cs.arg_count > max_a
         {
-            reasons.push(format!("expected <= {max_a} arg(s), got {arg_count}"));
+            reasons.push(format!("expected <= {max_a} arg(s), got {}", cs.arg_count));
         }
         for kw in &cfg.require_kwargs {
             if !kwargs.contains_key(kw) {
@@ -764,9 +717,6 @@ fn eval_call_contract(
             continue;
         }
 
-        let f_path = val_str(&r[9]).unwrap_or_default();
-        let line_no = val_usize(&r[10], 1);
-        let col_no = val_usize(&r[11], 1);
         let target_mod = cand.split(':').next().unwrap_or("").to_owned();
         diagnostics.push(Diagnostic {
             rule_id: rule.id.clone(),
@@ -774,79 +724,68 @@ fn eval_call_contract(
             confidence: "high".to_owned(),
             message: format!("{} ({})", rule.message, reasons.join("; ")),
             primary_location: Location {
-                file: f_path.clone(),
+                file: f_path.to_owned(),
                 line: line_no,
                 col: col_no,
-                symbol: Some(from_sym),
+                symbol: Some(cs.from_symbol_id.clone()),
             },
             witness_path: vec![WitnessHop {
                 hop: 1,
                 kind: "call".to_owned(),
-                from_module: mod_id,
+                from_module: mod_id.to_owned(),
                 to_module: target_mod,
-                file: f_path.clone(),
+                file: f_path.to_owned(),
                 line: line_no,
                 col: col_no,
-                snippet: snippets.line(&f_path, line_no),
+                snippet: snippets.line(f_path, line_no),
             }],
             uncertainty: Vec::new(),
             suggested_fix: rule.suggest.clone(),
         });
     }
 
-    Ok(diagnostics)
+    diagnostics
 }
 
-#[derive(Clone)]
-struct ContractSymbolInfo {
-    id: String,
-    mod_id: String,
-    name: String,
-    kind: String,
-    file_path: String,
+struct ContractSymbolInfo<'a> {
+    id: &'a str,
+    mod_id: &'a str,
+    name: &'a str,
+    kind: &'a str,
+    file_path: &'a str,
     line_no: usize,
     col_no: usize,
     end_line: usize,
-    ret_ann: Option<String>,
+    ret_ann: Option<&'a str>,
 }
 
-#[expect(
-    clippy::type_complexity,
-    reason = "borrows pre-indexed symbol maps without copying"
-)]
+type DecoratorWithSummary<'a> = (&'a ResolvedDecorator, Value);
+type CallRefWithFile<'a> = (&'a ResolvedRef, &'a str);
+
 struct ContractContext<'a> {
-    class_children: &'a HashMap<String, Vec<String>>,
-    decs_by_sym: &'a HashMap<String, Vec<(String, Option<String>, String, Option<String>, Value)>>,
-    direct_bases: &'a HashMap<String, Vec<(String, Option<String>)>>,
-    params_by_sym: &'a HashMap<
-        String,
-        Vec<(
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        )>,
-    >,
-    calls_by_sym: &'a HashMap<String, Vec<(Option<String>, String, String, usize, usize)>>,
-    imports_by_mod: &'a HashMap<String, Vec<ModImportEdge>>,
+    class_children: &'a HashMap<&'a str, Vec<&'a str>>,
+    decs_by_sym: &'a HashMap<&'a str, Vec<DecoratorWithSummary<'a>>>,
+    direct_bases: &'a HashMap<&'a str, Vec<&'a ResolvedInherit>>,
+    params_by_sym: &'a HashMap<&'a str, Vec<&'a ResolvedParameter>>,
+    calls_by_sym: &'a HashMap<&'a str, Vec<CallRefWithFile<'a>>>,
+    imports_by_mod: &'a HashMap<&'a str, Vec<ModImportEdge<'a>>>,
 }
 
-impl ContractContext<'_> {
-    fn all_bases(&self, cls_id: &str) -> Vec<(String, Option<String>)> {
+impl<'a> ContractContext<'a> {
+    fn all_bases(&self, cls_id: &'a str) -> Vec<&'a ResolvedInherit> {
         let mut visited = BTreeSet::new();
-        visited.insert(cls_id.to_owned());
+        visited.insert(cls_id);
         let mut queue = VecDeque::new();
-        queue.push_back(cls_id.to_owned());
+        queue.push_back(cls_id);
         let mut collected = Vec::new();
         while let Some(cur) = queue.pop_front() {
-            if let Some(bases) = self.direct_bases.get(&cur) {
-                for (base_expr, base_sym) in bases {
-                    collected.push((base_expr.clone(), base_sym.clone()));
-                    if let Some(bs) = base_sym
-                        && visited.insert(bs.clone())
+            if let Some(bases) = self.direct_bases.get(cur) {
+                for &inh in bases {
+                    collected.push(inh);
+                    if let Some(ref bs) = inh.base_symbol_id
+                        && visited.insert(bs.as_str())
                     {
-                        queue.push_back(bs.clone());
+                        queue.push_back(bs.as_str());
                     }
                 }
             }
@@ -856,34 +795,40 @@ impl ContractContext<'_> {
 
     fn matches_where(
         &self,
-        sym: &ContractSymbolInfo,
+        sym: &ContractSymbolInfo<'a>,
         where_filter: &BTreeMap<String, Vec<String>>,
     ) -> bool {
         if let Some(pats) = where_filter.get("in_modules")
-            && !match_any(&sym.mod_id, pats, match_module)
+            && !match_any(sym.mod_id, pats, match_module)
         {
             return false;
         }
         if let Some(pats) = where_filter.get("exclude_modules")
-            && match_any(&sym.mod_id, pats, match_module)
+            && match_any(sym.mod_id, pats, match_module)
         {
             return false;
         }
         if let Some(kinds) = where_filter.get("symbol_kind")
-            && !kinds.contains(&sym.kind)
+            && !kinds.iter().any(|k| k == sym.kind)
         {
             return false;
         }
         if let Some(pats) = where_filter.get("name_matches")
-            && !pats.iter().any(|p| fnmatch_case(&sym.name, p))
+            && !pats.iter().any(|p| fnmatch_case(sym.name, p))
         {
             return false;
         }
         if let Some(pats) = where_filter.get("decorated_with") {
-            let decs = self.decs_by_sym.get(&sym.id);
+            let decs = self.decs_by_sym.get(sym.id);
             let ok = decs.is_some_and(|list| {
-                list.iter().any(|(expr, res_id, root, attr, _)| {
-                    decorator_matches(expr, root, attr.as_deref(), res_id.as_deref(), pats)
+                list.iter().any(|(dec, _)| {
+                    decorator_matches(
+                        &dec.decorator_expr,
+                        &dec.root_name,
+                        dec.attr_name.as_deref(),
+                        dec.resolved_symbol_id.as_deref(),
+                        pats,
+                    )
                 })
             });
             if !ok {
@@ -894,12 +839,12 @@ impl ContractContext<'_> {
             if sym.kind != "class" {
                 return false;
             }
-            let bases = self.all_bases(&sym.id);
-            let ok = bases.iter().any(|(base_expr, base_sym)| {
-                base_sym
+            let bases = self.all_bases(sym.id);
+            let ok = bases.iter().any(|inh| {
+                inh.base_symbol_id
                     .as_deref()
                     .is_some_and(|bs| match_any(bs, pats, match_symbol))
-                    || pats.iter().any(|p| fnmatch_case(base_expr, p))
+                    || pats.iter().any(|p| fnmatch_case(&inh.base_expr, p))
             });
             if !ok {
                 return false;
@@ -911,34 +856,34 @@ impl ContractContext<'_> {
     fn check_clause(
         &self,
         snippets: &mut SnippetReader<'_>,
-        sym: &ContractSymbolInfo,
+        sym: &ContractSymbolInfo<'a>,
         clause: &str,
         val: &ContractClauseValue,
     ) -> (bool, Vec<WitnessHop>) {
         match (clause, val) {
             ("calls", ContractClauseValue::Patterns(patterns)) => {
-                let mut search_syms = vec![sym.id.clone()];
+                let mut search_syms = vec![sym.id];
                 if sym.kind == "class"
-                    && let Some(children) = self.class_children.get(&sym.id)
+                    && let Some(children) = self.class_children.get(sym.id)
                 {
-                    search_syms.extend(children.iter().cloned());
+                    search_syms.extend(children.iter().copied());
                 }
-                for s_id in &search_syms {
+                for s_id in search_syms {
                     if let Some(calls) = self.calls_by_sym.get(s_id) {
-                        for (to_sym, raw_expr, f_path, c_line, c_col) in calls {
-                            let cand = to_sym.as_deref().unwrap_or(raw_expr);
+                        for &(r, f_path) in calls {
+                            let cand = r.to_symbol_id.as_deref().unwrap_or(r.raw_expr.as_str());
                             if match_any(cand, patterns, match_symbol)
-                                || patterns.iter().any(|p| fnmatch_case(raw_expr, p))
+                                || patterns.iter().any(|p| fnmatch_case(&r.raw_expr, p))
                             {
                                 let hop = WitnessHop {
                                     hop: 1,
                                     kind: "call".to_owned(),
-                                    from_module: sym.mod_id.clone(),
+                                    from_module: sym.mod_id.to_owned(),
                                     to_module: cand.split(':').next().unwrap_or("").to_owned(),
-                                    file: f_path.clone(),
-                                    line: *c_line,
-                                    col: *c_col,
-                                    snippet: snippets.line(f_path, *c_line),
+                                    file: f_path.to_owned(),
+                                    line: r.line,
+                                    col: r.col,
+                                    snippet: snippets.line(f_path, r.line),
                                 };
                                 return (true, vec![hop]);
                             }
@@ -949,26 +894,20 @@ impl ContractContext<'_> {
             }
             ("imports", ContractClauseValue::Patterns(patterns)) => {
                 let mut visited = BTreeSet::new();
-                visited.insert(sym.mod_id.clone());
-                let mut queue: VecDeque<(String, ImportPath)> = VecDeque::new();
-                queue.push_back((sym.mod_id.clone(), Vec::new()));
+                visited.insert(sym.mod_id);
+                let mut queue: VecDeque<(&str, Vec<ImportHop<'_>>)> = VecDeque::new();
+                queue.push_back((sym.mod_id, Vec::new()));
                 while let Some((cur_mod, path)) = queue.pop_front() {
-                    if let Some(edges) = self.imports_by_mod.get(&cur_mod) {
-                        for (to_mod, is_int, f_path, i_line, i_col) in edges {
+                    if let Some(edges) = self.imports_by_mod.get(cur_mod) {
+                        for &(to_mod, is_int, f_path, i_line, i_col) in edges {
                             let mut new_path = path.clone();
-                            new_path.push((
-                                cur_mod.clone(),
-                                to_mod.clone(),
-                                f_path.clone(),
-                                *i_line,
-                                *i_col,
-                            ));
+                            new_path.push((cur_mod, to_mod, f_path, i_line, i_col));
                             if match_any(to_mod, patterns, match_module) {
                                 let hops = build_import_hops(snippets, &new_path);
                                 return (true, hops);
                             }
-                            if *is_int && visited.insert(to_mod.clone()) {
-                                queue.push_back((to_mod.clone(), new_path));
+                            if is_int && visited.insert(to_mod) {
+                                queue.push_back((to_mod, new_path));
                             }
                         }
                     }
@@ -976,17 +915,17 @@ impl ContractContext<'_> {
                 (false, Vec::new())
             }
             ("has_parameter_annotation", ContractClauseValue::Patterns(patterns)) => {
-                if let Some(params) = self.params_by_sym.get(&sym.id) {
-                    for (_p_name, ann_expr, ann_sym, _, _) in params {
-                        if ann_sym
+                if let Some(params) = self.params_by_sym.get(sym.id) {
+                    for p in params {
+                        if p.annotation_symbol_id
                             .as_deref()
                             .is_some_and(|a| match_any(a, patterns, match_symbol))
                         {
                             return (true, Vec::new());
                         }
-                        if let Some(expr) = ann_expr {
+                        if let Some(ref expr) = p.annotation_expr {
                             let cleaned = expr.trim_matches(|c| c == '"' || c == '\'');
-                            if patterns.iter().any(|p| fnmatch_case(cleaned, p))
+                            if patterns.iter().any(|pat| fnmatch_case(cleaned, pat))
                                 || match_any(cleaned, patterns, match_symbol)
                             {
                                 return (true, Vec::new());
@@ -997,17 +936,17 @@ impl ContractContext<'_> {
                 (false, Vec::new())
             }
             ("has_parameter_default_call", ContractClauseValue::Patterns(patterns)) => {
-                if let Some(params) = self.params_by_sym.get(&sym.id) {
-                    for (_p_name, _, _, def_expr, def_call) in params {
-                        if def_call
+                if let Some(params) = self.params_by_sym.get(sym.id) {
+                    for p in params {
+                        if p.default_call_symbol_id
                             .as_deref()
                             .is_some_and(|dc| match_any(dc, patterns, match_symbol))
                         {
                             return (true, Vec::new());
                         }
-                        if let Some(expr) = def_expr {
+                        if let Some(ref expr) = p.default_expr {
                             let call_head = expr.split('(').next().unwrap_or("").trim();
-                            if patterns.iter().any(|p| fnmatch_case(call_head, p)) {
+                            if patterns.iter().any(|pat| fnmatch_case(call_head, pat)) {
                                 return (true, Vec::new());
                             }
                         }
@@ -1016,13 +955,13 @@ impl ContractContext<'_> {
                 (false, Vec::new())
             }
             ("has_decorator", ContractClauseValue::Patterns(patterns)) => {
-                if let Some(decs) = self.decs_by_sym.get(&sym.id) {
-                    for (expr, res_id, root, attr, _) in decs {
+                if let Some(decs) = self.decs_by_sym.get(sym.id) {
+                    for (dec, _) in decs {
                         if decorator_matches(
-                            expr,
-                            root,
-                            attr.as_deref(),
-                            res_id.as_deref(),
+                            &dec.decorator_expr,
+                            &dec.root_name,
+                            dec.attr_name.as_deref(),
+                            dec.resolved_symbol_id.as_deref(),
                             patterns,
                         ) {
                             return (true, Vec::new());
@@ -1032,8 +971,8 @@ impl ContractContext<'_> {
                 (false, Vec::new())
             }
             ("has_decorator_kwarg", ContractClauseValue::Patterns(patterns)) => {
-                if let Some(decs) = self.decs_by_sym.get(&sym.id) {
-                    for (_, _, _, _, arg_summary) in decs {
+                if let Some(decs) = self.decs_by_sym.get(sym.id) {
+                    for (_, arg_summary) in decs {
                         if let Some(Value::Object(kw_map)) = arg_summary.get("kwargs")
                             && kw_map
                                 .keys()
@@ -1046,8 +985,8 @@ impl ContractContext<'_> {
                 (false, Vec::new())
             }
             ("decorator_kwarg_values", ContractClauseValue::ScalarMap(expected_map)) => {
-                if let Some(decs) = self.decs_by_sym.get(&sym.id) {
-                    for (_, _, _, _, arg_summary) in decs {
+                if let Some(decs) = self.decs_by_sym.get(sym.id) {
+                    for (_, arg_summary) in decs {
                         if let Some(Value::Object(kw_map)) = arg_summary.get("kwargs")
                             && expected_map
                                 .iter()
@@ -1060,13 +999,13 @@ impl ContractContext<'_> {
                 (false, Vec::new())
             }
             ("require_typed_params", ContractClauseValue::Bool(val)) => {
-                let all_typed = self.params_by_sym.get(&sym.id).is_none_or(|params| {
+                let all_typed = self.params_by_sym.get(sym.id).is_none_or(|params| {
                     params
                         .iter()
-                        .filter(|(p_name, _, _, _, _)| {
-                            !(sym.kind == "method" && matches!(p_name.as_str(), "self" | "cls"))
+                        .filter(|p| {
+                            !(sym.kind == "method" && matches!(p.name.as_str(), "self" | "cls"))
                         })
-                        .all(|(_, ann_expr, _, _, _)| ann_expr.is_some())
+                        .all(|p| p.annotation_expr.is_some())
                 });
                 (if *val { all_typed } else { !all_typed }, Vec::new())
             }
@@ -1084,160 +1023,98 @@ impl ContractContext<'_> {
 }
 
 fn eval_require_contract(
-    store: &FactStore,
+    idx: &EvalIndex<'_>,
     snippets: &mut SnippetReader<'_>,
     rule: &RuleSpec,
     cfg: &RequireContractConfig,
-) -> Result<Vec<Diagnostic>, PywardError> {
-    let (_, sym_rows) = store.query(
-        "SELECT s.id, s.module_id, s.parent_symbol_id, s.name, s.kind, \
-                m.file_path, s.line, s.col, s.end_line, s.return_annotation_expr \
-         FROM symbols s \
-         JOIN modules m ON m.id = s.module_id \
-         ORDER BY m.file_path, s.line, s.col;",
-    )?;
-    let mut symbols = Vec::with_capacity(sym_rows.len());
-    let mut class_children: HashMap<String, Vec<String>> = HashMap::new();
-    for r in sym_rows {
-        let sid = val_str(&r[0]).unwrap_or_default();
-        let pid = val_str(&r[2]);
-        if let Some(ref p_id) = pid {
+) -> Vec<Diagnostic> {
+    let mut symbols = Vec::with_capacity(idx.workspace.symbols.len());
+    let mut class_children: HashMap<&str, Vec<&str>> = HashMap::new();
+    for s in &idx.workspace.symbols {
+        let Some(&file_path) = idx.module_file.get(s.module_id.as_str()) else {
+            continue;
+        };
+        if let Some(ref pid) = s.parent_symbol_id {
             class_children
-                .entry(p_id.clone())
+                .entry(pid.as_str())
                 .or_default()
-                .push(sid.clone());
+                .push(s.id.as_str());
         }
         symbols.push(ContractSymbolInfo {
-            id: sid,
-            mod_id: val_str(&r[1]).unwrap_or_default(),
-            name: val_str(&r[3]).unwrap_or_default(),
-            kind: val_str(&r[4]).unwrap_or_default(),
-            file_path: val_str(&r[5]).unwrap_or_default(),
-            line_no: val_usize(&r[6], 1),
-            col_no: val_usize(&r[7], 1),
-            end_line: val_usize(&r[8], 1),
-            ret_ann: val_str(&r[9]),
+            id: s.id.as_str(),
+            mod_id: s.module_id.as_str(),
+            name: s.name.as_str(),
+            kind: s.kind.as_str(),
+            file_path,
+            line_no: s.line,
+            col_no: s.col,
+            end_line: s.end_line,
+            ret_ann: s.return_annotation_expr.as_deref(),
         });
     }
+    symbols.sort_by(|a, b| {
+        (a.file_path, a.line_no, a.col_no).cmp(&(b.file_path, b.line_no, b.col_no))
+    });
 
-    let (_, dec_rows) = store.query(
-        "SELECT target_symbol_id, decorator_expr, resolved_symbol_id, \
-                root_name, attr_name, arg_summary_json \
-         FROM decorators;",
-    )?;
-    #[expect(
-        clippy::type_complexity,
-        reason = "local map tuple mirrors decorator table projection"
-    )]
-    let mut decs_by_sym: HashMap<
-        String,
-        Vec<(String, Option<String>, String, Option<String>, Value)>,
-    > = HashMap::new();
-    for r in dec_rows {
-        let target_id = val_str(&r[0]).unwrap_or_default();
-        let arg_summary = val_str(&r[5])
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    let mut decs_by_sym: HashMap<&str, Vec<DecoratorWithSummary<'_>>> = HashMap::new();
+    for dec in &idx.workspace.decorators {
+        let arg_summary = serde_json::from_str::<Value>(&dec.arg_summary_json)
+            .ok()
             .filter(Value::is_object)
             .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-        decs_by_sym.entry(target_id).or_default().push((
-            val_str(&r[1]).unwrap_or_default(),
-            val_str(&r[2]),
-            val_str(&r[3]).unwrap_or_default(),
-            val_str(&r[4]),
-            arg_summary,
-        ));
+        decs_by_sym
+            .entry(dec.target_symbol_id.as_str())
+            .or_default()
+            .push((dec, arg_summary));
     }
 
-    let (_, inh_rows) =
-        store.query("SELECT class_symbol_id, base_expr, base_symbol_id FROM inherits;")?;
-    let mut direct_bases: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
-    for r in inh_rows {
+    let mut direct_bases: HashMap<&str, Vec<&ResolvedInherit>> = HashMap::new();
+    for inh in &idx.workspace.inherits {
         direct_bases
-            .entry(val_str(&r[0]).unwrap_or_default())
+            .entry(inh.class_symbol_id.as_str())
             .or_default()
-            .push((val_str(&r[1]).unwrap_or_default(), val_str(&r[2])));
+            .push(inh);
     }
 
-    let (_, param_rows) = store.query(
-        "SELECT symbol_id, name, annotation_expr, annotation_symbol_id, \
-                default_expr, default_call_symbol_id \
-         FROM parameters;",
-    )?;
-    #[expect(
-        clippy::type_complexity,
-        reason = "local map tuple mirrors parameter table projection"
-    )]
-    let mut params_by_sym: HashMap<
-        String,
-        Vec<(
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        )>,
-    > = HashMap::new();
-    for r in param_rows {
+    let mut params_by_sym: HashMap<&str, Vec<&ResolvedParameter>> = HashMap::new();
+    for p in &idx.workspace.parameters {
         params_by_sym
-            .entry(val_str(&r[0]).unwrap_or_default())
+            .entry(p.symbol_id.as_str())
             .or_default()
-            .push((
-                val_str(&r[1]).unwrap_or_default(),
-                val_str(&r[2]),
-                val_str(&r[3]),
-                val_str(&r[4]),
-                val_str(&r[5]),
-            ));
+            .push(p);
     }
 
-    let (_, call_rows) = store.query(
-        "SELECT r.from_symbol_id, r.to_symbol_id, r.raw_expr, m.file_path, r.line, r.col \
-         FROM refs r \
-         JOIN modules m ON m.id = r.from_module_id \
-         WHERE r.ref_kind = 'call';",
-    )?;
-    #[expect(
-        clippy::type_complexity,
-        reason = "local map tuple mirrors call-ref projection"
-    )]
-    let mut calls_by_sym: HashMap<String, Vec<(Option<String>, String, String, usize, usize)>> =
-        HashMap::new();
-    for r in call_rows {
+    let mut calls_by_sym: HashMap<&str, Vec<CallRefWithFile<'_>>> = HashMap::new();
+    for r in &idx.workspace.refs {
+        if r.ref_kind != "call" {
+            continue;
+        }
+        let Some(&file_path) = idx.module_file.get(r.from_module_id.as_str()) else {
+            continue;
+        };
         calls_by_sym
-            .entry(val_str(&r[0]).unwrap_or_default())
+            .entry(r.from_symbol_id.as_str())
             .or_default()
-            .push((
-                val_str(&r[1]),
-                val_str(&r[2]).unwrap_or_default(),
-                val_str(&r[3]).unwrap_or_default(),
-                val_usize(&r[4], 1),
-                val_usize(&r[5], 1),
-            ));
+            .push((r, file_path));
     }
 
-    let tc_filter = if cfg.ignore_type_checking {
-        "WHERE i.is_type_checking = 0"
-    } else {
-        ""
-    };
-    let imp_sql = format!(
-        "SELECT i.from_module_id, i.to_module_id, i.is_internal, m.file_path, i.line, i.col \
-         FROM imports i \
-         JOIN modules m ON m.id = i.from_module_id \
-         {tc_filter};"
-    );
-    let (_, imp_rows) = store.query(&imp_sql)?;
-    let mut imports_by_mod: HashMap<String, Vec<ModImportEdge>> = HashMap::new();
-    for r in imp_rows {
+    let mut imports_by_mod: HashMap<&str, Vec<ModImportEdge<'_>>> = HashMap::new();
+    for imp in &idx.workspace.imports {
+        if cfg.ignore_type_checking && imp.is_type_checking {
+            continue;
+        }
+        let Some(&file_path) = idx.module_file.get(imp.from_module_id.as_str()) else {
+            continue;
+        };
         imports_by_mod
-            .entry(val_str(&r[0]).unwrap_or_default())
+            .entry(imp.from_module_id.as_str())
             .or_default()
             .push((
-                val_str(&r[1]).unwrap_or_default(),
-                val_bool(&r[2]),
-                val_str(&r[3]).unwrap_or_default(),
-                val_usize(&r[4], 1),
-                val_usize(&r[5], 1),
+                imp.to_module_id.as_str(),
+                imp.is_internal,
+                file_path,
+                imp.line,
+                imp.col,
             ));
     }
 
@@ -1291,10 +1168,10 @@ fn eval_require_contract(
                 confidence: "high".to_owned(),
                 message: format!("{} ({})", rule.message, failed_reasons.join("; ")),
                 primary_location: Location {
-                    file: sym.file_path.clone(),
+                    file: sym.file_path.to_owned(),
                     line: sym.line_no,
                     col: sym.col_no,
-                    symbol: Some(sym.id.clone()),
+                    symbol: Some(sym.id.to_owned()),
                 },
                 witness_path: witness,
                 uncertainty: Vec::new(),
@@ -1303,118 +1180,51 @@ fn eval_require_contract(
         }
     }
 
-    Ok(diagnostics)
+    diagnostics
 }
 
-fn eval_dead_symbols(
-    store: &mut FactStore,
-    root: &Path,
+fn eval_dead_symbols_in_memory<'a>(
+    idx: &EvalIndex<'a>,
+    entrypoints: &EntrypointMap,
     rule: &RuleSpec,
     cfg: &DeadSymbolsConfig,
-) -> Result<Vec<Diagnostic>, PywardError> {
+) -> Vec<Diagnostic> {
     let min_conf_rank = confidence_rank(&cfg.min_confidence);
-    if !cfg.entrypoint_packs.is_empty() {
-        let known_requested: Vec<String> = cfg
-            .entrypoint_packs
-            .iter()
-            .filter(|p| BUILTIN_PACKS.contains(&p.as_str()))
-            .cloned()
-            .collect();
-        if !known_requested.is_empty() {
-            populate_entrypoints(store, root, Some(&known_requested))?;
-        }
-    }
 
-    let (_, mod_rows) = store.query("SELECT id, file_path, has_explicit_all FROM modules;")?;
-    let mut mod_explicit_all = HashMap::new();
-    for r in mod_rows {
-        mod_explicit_all.insert(val_str(&r[0]).unwrap_or_default(), val_bool(&r[2]));
-    }
+    let mod_explicit_all: HashMap<&str, bool> = idx
+        .workspace
+        .modules
+        .iter()
+        .map(|m| (m.module_id.as_str(), m.has_explicit_all))
+        .collect();
 
-    let (_, sym_rows) = store.query(
-        "SELECT s.id, s.module_id, s.parent_symbol_id, s.name, s.kind, \
-                s.is_exported, m.file_path, s.line, s.col \
-         FROM symbols s \
-         JOIN modules m ON m.id = s.module_id \
-         ORDER BY m.file_path, s.line, s.col;",
-    )?;
-    let mut ordered_sym_ids = Vec::with_capacity(sym_rows.len());
-    #[expect(
-        clippy::type_complexity,
-        reason = "local symbol tuple avoids a single-use row wrapper"
-    )]
-    let mut symbols: HashMap<
-        String,
-        (
-            String,
-            Option<String>,
-            String,
-            String,
-            bool,
-            String,
-            usize,
-            usize,
-        ),
-    > = HashMap::with_capacity(sym_rows.len());
-    for r in sym_rows {
-        let sid = val_str(&r[0]).unwrap_or_default();
-        ordered_sym_ids.push(sid.clone());
-        symbols.insert(
-            sid,
-            (
-                val_str(&r[1]).unwrap_or_default(),
-                val_str(&r[2]),
-                val_str(&r[3]).unwrap_or_default(),
-                val_str(&r[4]).unwrap_or_default(),
-                val_bool(&r[5]),
-                val_str(&r[6]).unwrap_or_default(),
-                val_usize(&r[7], 1),
-                val_usize(&r[8], 1),
-            ),
-        );
-    }
+    let mut ordered_syms: Vec<(&str, &RawSymbol)> = idx
+        .workspace
+        .symbols
+        .iter()
+        .filter_map(|s| {
+            let f_path = idx.module_file.get(s.module_id.as_str()).copied()?;
+            Some((f_path, s))
+        })
+        .collect();
+    ordered_syms.sort_by(|a, b| (a.0, a.1.line, a.1.col).cmp(&(b.0, b.1.line, b.1.col)));
 
-    let (_, dec_rows) = store.query(
-        "SELECT target_symbol_id, decorator_expr, resolved_symbol_id, root_name, attr_name \
-         FROM decorators;",
-    )?;
-    #[expect(
-        clippy::type_complexity,
-        reason = "local decorator tuple avoids a single-use row wrapper"
-    )]
-    let mut decs_by_sym: HashMap<
-        String,
-        Vec<(String, Option<String>, String, Option<String>)>,
-    > = HashMap::new();
-    for r in dec_rows {
+    let mut decs_by_sym: HashMap<&str, Vec<&ResolvedDecorator>> = HashMap::new();
+    for dec in &idx.workspace.decorators {
         decs_by_sym
-            .entry(val_str(&r[0]).unwrap_or_default())
+            .entry(dec.target_symbol_id.as_str())
             .or_default()
-            .push((
-                val_str(&r[1]).unwrap_or_default(),
-                val_str(&r[2]),
-                val_str(&r[3]).unwrap_or_default(),
-                val_str(&r[4]),
-            ));
+            .push(dec);
     }
 
-    let (_, inh_rows) =
-        store.query("SELECT class_symbol_id, base_expr, base_symbol_id FROM inherits;")?;
-    let (_, param_rows) = store.query(
-        "SELECT symbol_id, annotation_symbol_id, default_call_symbol_id, default_expr FROM parameters;",
-    )?;
-
-    let mut roots = BTreeSet::new();
+    let mut roots: BTreeSet<&str> = BTreeSet::new();
     let ep_pack_set: BTreeSet<&str> = cfg.entrypoint_packs.iter().map(String::as_str).collect();
-    let (_, ep_rows) = store.query("SELECT symbol_id, pack FROM entrypoints;")?;
-    for r in ep_rows {
-        let ep_sym = val_str(&r[0]).unwrap_or_default();
-        let pack_str = val_str(&r[1]).unwrap_or_default();
+    for (ep_sym, pack_str) in entrypoints.keys() {
         if ep_pack_set.is_empty()
             || ep_pack_set.contains(pack_str.as_str())
             || !BUILTIN_PACKS.contains(&pack_str.as_str())
         {
-            roots.insert(ep_sym);
+            roots.insert(ep_sym.as_str());
         }
     }
 
@@ -1431,174 +1241,176 @@ fn eval_dead_symbols(
         .get("decorators")
         .map_or(&[][..], Vec::as_slice);
 
-    for sid in &ordered_sym_ids {
-        let Some((mid, _, _name, _kind, is_exp, _, _, _)) = symbols.get(sid) else {
-            continue;
-        };
+    for &(_, sym) in &ordered_syms {
+        let sid = sym.id.as_str();
+        let mid = sym.module_id.as_str();
         if !ep_mods.is_empty() && match_any(mid, ep_mods, match_module) {
-            roots.insert(sid.clone());
+            roots.insert(sid);
         }
         if !ep_syms.is_empty() && match_any(sid, ep_syms, match_symbol) {
-            roots.insert(sid.clone());
+            roots.insert(sid);
         }
         if !ep_decs.is_empty()
             && decs_by_sym.get(sid).is_some_and(|decs| {
-                decs.iter().any(|(expr, res_id, root_name, attr_name)| {
+                decs.iter().any(|dec| {
                     decorator_matches(
-                        expr,
-                        root_name,
-                        attr_name.as_deref(),
-                        res_id.as_deref(),
+                        &dec.decorator_expr,
+                        &dec.root_name,
+                        dec.attr_name.as_deref(),
+                        dec.resolved_symbol_id.as_deref(),
                         ep_decs,
                     )
                 })
             })
         {
-            roots.insert(sid.clone());
+            roots.insert(sid);
         }
         if cfg.ignore_public_all_exports
             && mod_explicit_all.get(mid).copied().unwrap_or(false)
-            && *is_exp
+            && sym.is_exported
         {
-            roots.insert(sid.clone());
+            roots.insert(sid);
         }
     }
 
-    let mut adj: HashMap<String, BTreeSet<String>> = HashMap::new();
-    let add_edge =
-        |adj: &mut HashMap<String, BTreeSet<String>>, src: Option<&str>, dst: Option<&str>| {
-            if let (Some(s), Some(d)) = (src, dst)
-                && symbols.contains_key(d)
-            {
-                adj.entry(s.to_owned()).or_default().insert(d.to_owned());
-            }
-        };
-
-    let (_, ref_rows) =
-        store.query("SELECT from_module_id, from_symbol_id, to_symbol_id FROM refs;")?;
-    for r in ref_rows {
-        let fmod = val_str(&r[0]);
-        let fsym = val_str(&r[1]);
-        if let Some(tsym) = val_str(&r[2]) {
-            add_edge(&mut adj, fsym.as_deref(), Some(&tsym));
-            add_edge(&mut adj, fmod.as_deref(), Some(&tsym));
-        }
-    }
-    for r in inh_rows {
-        let cls_id = val_str(&r[0]);
-        let base_sym = val_str(&r[2]);
-        add_edge(&mut adj, cls_id.as_deref(), base_sym.as_deref());
-    }
-    let (_, imp_rows) = store.query(
-        "SELECT from_module_id, in_symbol_id, target_symbol_id FROM imports WHERE target_symbol_id IS NOT NULL;",
-    )?;
-    for r in imp_rows {
-        let fmod = val_str(&r[0]);
-        let insym = val_str(&r[1]);
-        let tsym = val_str(&r[2]);
-        let src = insym.as_deref().or(fmod.as_deref());
-        add_edge(&mut adj, src, tsym.as_deref());
-    }
-    let (_, rx_rows) =
-        store.query("SELECT exporting_module_id, target_symbol_id FROM reexports;")?;
-    for r in rx_rows {
-        let exp_mod = val_str(&r[0]);
-        let tsym = val_str(&r[1]);
-        add_edge(&mut adj, exp_mod.as_deref(), tsym.as_deref());
-    }
-    for (target_id, decs) in &decs_by_sym {
-        for (_, res_id, _, _) in decs {
-            add_edge(&mut adj, Some(target_id.as_str()), res_id.as_deref());
-        }
-    }
-    for r in param_rows {
-        let sid = val_str(&r[0]);
-        let ann_sym = val_str(&r[1]);
-        let def_call = val_str(&r[2]);
-        add_edge(&mut adj, sid.as_deref(), ann_sym.as_deref());
-        add_edge(&mut adj, sid.as_deref(), def_call.as_deref());
-    }
-    for (sid, (_, pid, name, kind, _, _, _, _)) in &symbols {
-        if kind == "method"
-            && let Some(parent_id) = pid
+    let mut adj: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+    let add_edge = |adj: &mut HashMap<&'a str, BTreeSet<&'a str>>,
+                    src: Option<&'a str>,
+                    dst: Option<&'a str>| {
+        if let (Some(s), Some(d)) = (src, dst)
+            && idx.symbol_by_id.contains_key(d)
         {
-            add_edge(&mut adj, Some(sid.as_str()), Some(parent_id.as_str()));
-            if name.starts_with("__") && name.ends_with("__") {
-                add_edge(&mut adj, Some(parent_id.as_str()), Some(sid.as_str()));
+            adj.entry(s).or_default().insert(d);
+        }
+    };
+
+    for r in &idx.workspace.refs {
+        if let Some(tsym) = r.to_symbol_id.as_deref() {
+            add_edge(&mut adj, Some(r.from_symbol_id.as_str()), Some(tsym));
+            add_edge(&mut adj, Some(r.from_module_id.as_str()), Some(tsym));
+        }
+    }
+    for inh in &idx.workspace.inherits {
+        add_edge(
+            &mut adj,
+            Some(inh.class_symbol_id.as_str()),
+            inh.base_symbol_id.as_deref(),
+        );
+    }
+    for imp in &idx.workspace.imports {
+        if imp.target_symbol_id.is_some() {
+            let src = imp
+                .in_symbol_id
+                .as_deref()
+                .unwrap_or(imp.from_module_id.as_str());
+            add_edge(&mut adj, Some(src), imp.target_symbol_id.as_deref());
+        }
+    }
+    for rx in &idx.workspace.reexports {
+        add_edge(
+            &mut adj,
+            Some(rx.exporting_module_id.as_str()),
+            Some(rx.target_symbol_id.as_str()),
+        );
+    }
+    for (&target_id, decs) in &decs_by_sym {
+        for dec in decs {
+            add_edge(&mut adj, Some(target_id), dec.resolved_symbol_id.as_deref());
+        }
+    }
+    for p in &idx.workspace.parameters {
+        add_edge(
+            &mut adj,
+            Some(p.symbol_id.as_str()),
+            p.annotation_symbol_id.as_deref(),
+        );
+        add_edge(
+            &mut adj,
+            Some(p.symbol_id.as_str()),
+            p.default_call_symbol_id.as_deref(),
+        );
+    }
+    for sym in &idx.workspace.symbols {
+        if sym.kind == "method"
+            && let Some(ref parent_id) = sym.parent_symbol_id
+        {
+            add_edge(&mut adj, Some(sym.id.as_str()), Some(parent_id.as_str()));
+            if sym.name.starts_with("__") && sym.name.ends_with("__") {
+                add_edge(&mut adj, Some(parent_id.as_str()), Some(sym.id.as_str()));
             }
         }
     }
 
-    let mut reachable = BTreeSet::new();
-    let mut queue: VecDeque<String> = roots.into_iter().collect();
+    let mut reachable: BTreeSet<&str> = BTreeSet::new();
+    let mut queue: VecDeque<&str> = roots.into_iter().collect();
     while let Some(cur) = queue.pop_front() {
-        if !reachable.insert(cur.clone()) {
+        if !reachable.insert(cur) {
             continue;
         }
-        if let Some(nexts) = adj.get(&cur) {
-            for nxt in nexts {
+        if let Some(nexts) = adj.get(cur) {
+            for &nxt in nexts {
                 if !reachable.contains(nxt) {
-                    queue.push_back(nxt.clone());
+                    queue.push_back(nxt);
                 }
             }
         }
     }
 
-    let (_, dyn_rows) = store.query(
-        "SELECT d.module_id, d.kind, d.target_hint, m.file_path, d.line, d.col \
-         FROM dynamic_escapes d \
-         JOIN modules m ON m.id = d.module_id;",
-    )?;
-    let mut escapes_by_mod: HashMap<String, Vec<UncertaintyNote>> = HashMap::new();
-    for r in dyn_rows {
-        let dmod = val_str(&r[0]).unwrap_or_default();
-        let dkind = val_str(&r[1]).unwrap_or_default();
-        let dhint = val_str(&r[2]);
-        let dfile = val_str(&r[3]).unwrap_or_default();
-        let dline = val_usize(&r[4], 1);
-        let dcol = val_usize(&r[5], 1);
-        let detail = match &dhint {
-            Some(h) => format!("Dynamic {dkind} ({h})"),
-            None => format!("Dynamic {dkind}"),
+    let mut escapes_by_mod: HashMap<&str, Vec<UncertaintyNote>> = HashMap::new();
+    for d in &idx.workspace.dynamic_escapes {
+        let Some(&dfile) = idx.module_file.get(d.module_id.as_str()) else {
+            continue;
+        };
+        let detail = match &d.target_hint {
+            Some(h) => format!("Dynamic {} ({h})", d.kind),
+            None => format!("Dynamic {}", d.kind),
         };
         let note = UncertaintyNote {
-            kind: dkind.clone(),
-            file: dfile,
-            line: dline,
-            col: dcol,
+            kind: d.kind.clone(),
+            file: dfile.to_owned(),
+            line: d.line,
+            col: d.col,
             detail,
         };
-        escapes_by_mod.entry(dmod).or_default().push(note.clone());
-        if dkind == "wildcard_import"
-            && let Some(hint) = dhint
+        escapes_by_mod
+            .entry(d.module_id.as_str())
+            .or_default()
+            .push(note.clone());
+        if d.kind == "wildcard_import"
+            && let Some(ref hint) = d.target_hint
         {
-            escapes_by_mod.entry(hint).or_default().push(note);
+            escapes_by_mod.entry(hint.as_str()).or_default().push(note);
         }
     }
 
     let include_kinds: BTreeSet<&str> = cfg.include_kinds.iter().map(String::as_str).collect();
     let mut diagnostics = Vec::new();
-    for sid in ordered_sym_ids {
-        let Some((mid, _, name, kind, _, fpath, line_no, col_no)) = symbols.get(&sid) else {
-            continue;
-        };
-        if !include_kinds.contains(kind.as_str()) {
+    for (fpath, sym) in ordered_syms {
+        if !include_kinds.contains(sym.kind.as_str()) {
             continue;
         }
-        if cfg.ignore_dunder && name.starts_with("__") && name.ends_with("__") && name.len() > 4 {
+        if cfg.ignore_dunder
+            && sym.name.starts_with("__")
+            && sym.name.ends_with("__")
+            && sym.name.len() > 4
+        {
             continue;
         }
+        let sid = sym.id.as_str();
         if let Some((base_sid, _)) = sid.split_once('#')
             && reachable.contains(base_sid)
         {
             continue;
         }
-        if reachable.contains(&sid) {
+        if reachable.contains(sid) {
             continue;
         }
 
         let notes = if cfg.downgrade_on_dynamic_escapes {
-            escapes_by_mod.get(mid).cloned().unwrap_or_default()
+            escapes_by_mod
+                .get(sym.module_id.as_str())
+                .cloned()
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -1613,10 +1425,10 @@ fn eval_dead_symbols(
             confidence: confidence.to_owned(),
             message: format!("{} ({sid})", rule.message),
             primary_location: Location {
-                file: fpath.clone(),
-                line: *line_no,
-                col: *col_no,
-                symbol: Some(sid),
+                file: fpath.to_owned(),
+                line: sym.line,
+                col: sym.col,
+                symbol: Some(sym.id.clone()),
             },
             witness_path: Vec::new(),
             uncertainty: notes,
@@ -1624,16 +1436,48 @@ fn eval_dead_symbols(
         });
     }
 
-    Ok(diagnostics)
+    diagnostics
 }
 
-fn eval_sql_query(store: &FactStore, rule: &RuleSpec) -> Result<Vec<Diagnostic>, PywardError> {
+fn eval_dead_symbols(
+    store: &mut FactStore,
+    root: &Path,
+    rule: &RuleSpec,
+    cfg: &DeadSymbolsConfig,
+) -> Result<Vec<Diagnostic>, PywardError> {
+    if !cfg.entrypoint_packs.is_empty() {
+        let known_requested: Vec<String> = cfg
+            .entrypoint_packs
+            .iter()
+            .filter(|p| BUILTIN_PACKS.contains(&p.as_str()))
+            .cloned()
+            .collect();
+        if !known_requested.is_empty() {
+            populate_entrypoints(store, root, Some(&known_requested))?;
+        }
+    }
+
+    let _ = store.workspace_or_load()?;
+    let workspace = store.workspace().ok_or_else(|| {
+        PywardError::SqlQuery("Workspace not indexed; call FactStore::index first.".to_owned())
+    })?;
+    let idx = EvalIndex::new(workspace);
+    Ok(eval_dead_symbols_in_memory(
+        &idx,
+        store.entrypoints(),
+        rule,
+        cfg,
+    ))
+}
+
+fn eval_sql_query(store: &mut FactStore, rule: &RuleSpec) -> Result<Vec<Diagnostic>, PywardError> {
     let Some(sql) = rule.query.as_deref() else {
         return Err(PywardError::RuleValidation(format!(
             "Rule '{}' has neither preset nor query.",
             rule.id
         )));
     };
+    store.ensure_sqlite_materialized()?;
     let (columns, rows) = store.query(sql)?;
     let col_idx: HashMap<String, usize> = columns
         .iter()
@@ -1691,27 +1535,35 @@ fn eval_sql_query(store: &FactStore, rule: &RuleSpec) -> Result<Vec<Diagnostic>,
     Ok(diagnostics)
 }
 
-/// Evaluate a single `RuleSpec` against an indexed `FactStore`.
-pub fn evaluate_rule(
+fn evaluate_rule_with_snippets(
     store: &mut FactStore,
     root: &Path,
+    snippets: &mut SnippetReader<'_>,
     rule: &RuleSpec,
 ) -> Result<Vec<Diagnostic>, PywardError> {
-    let mut snippets = SnippetReader::new(root);
     let diags = if rule.query.is_some() {
         eval_sql_query(store, rule)?
     } else if let Some(ref cfg) = rule.config {
         match cfg {
-            PresetConfig::ForbidImportPath(c) => {
-                eval_forbid_import_path(store, &mut snippets, rule, c)?
-            }
-            PresetConfig::RestrictImport(c) => eval_restrict_import(store, &mut snippets, rule, c)?,
-            PresetConfig::ForbidUsage(c) => eval_forbid_usage(store, &mut snippets, rule, c)?,
-            PresetConfig::CallContract(c) => eval_call_contract(store, &mut snippets, rule, c)?,
-            PresetConfig::RequireContract(c) => {
-                eval_require_contract(store, &mut snippets, rule, c)?
-            }
             PresetConfig::DeadSymbols(c) => eval_dead_symbols(store, root, rule, c)?,
+            other => {
+                let workspace = store.workspace_or_load()?;
+                let idx = EvalIndex::new(workspace);
+                match other {
+                    PresetConfig::ForbidImportPath(c) => {
+                        eval_forbid_import_path(&idx, snippets, rule, c)
+                    }
+                    PresetConfig::RestrictImport(c) => {
+                        eval_restrict_import(&idx, snippets, rule, c)
+                    }
+                    PresetConfig::ForbidUsage(c) => eval_forbid_usage(&idx, snippets, rule, c),
+                    PresetConfig::CallContract(c) => eval_call_contract(&idx, snippets, rule, c),
+                    PresetConfig::RequireContract(c) => {
+                        eval_require_contract(&idx, snippets, rule, c)
+                    }
+                    PresetConfig::DeadSymbols(_) => Vec::new(),
+                }
+            }
         }
     } else {
         return Err(PywardError::RuleValidation(format!(
@@ -1723,15 +1575,31 @@ pub fn evaluate_rule(
     Ok(apply_suppressions(root, std::slice::from_ref(rule), diags))
 }
 
+/// Evaluate a single `RuleSpec` against an indexed `FactStore`.
+pub fn evaluate_rule(
+    store: &mut FactStore,
+    root: &Path,
+    rule: &RuleSpec,
+) -> Result<Vec<Diagnostic>, PywardError> {
+    let mut snippets = SnippetReader::new(root);
+    evaluate_rule_with_snippets(store, root, &mut snippets, rule)
+}
+
 /// Evaluate all `rules` and return deterministically sorted diagnostics.
 pub fn evaluate_rules(
     store: &mut FactStore,
     root: &Path,
     rules: &[RuleSpec],
 ) -> Result<Vec<Diagnostic>, PywardError> {
+    let mut snippets = SnippetReader::new(root);
     let mut all_diags = Vec::new();
     for rule in rules {
-        all_diags.extend(evaluate_rule(store, root, rule)?);
+        all_diags.extend(evaluate_rule_with_snippets(
+            store,
+            root,
+            &mut snippets,
+            rule,
+        )?);
     }
     all_diags.sort_by(|a, b| {
         (

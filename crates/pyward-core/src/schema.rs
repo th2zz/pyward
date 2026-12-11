@@ -5,6 +5,9 @@ use crate::error::PywardError;
 /// Current SQLite fact schema version (matches Stage 1 Schema v2).
 pub const SCHEMA_VERSION: u32 = 2;
 
+/// Binary cache encoding version stored in `meta.cache_format`.
+pub const CACHE_FORMAT_VERSION: &str = "postcard_v1";
+
 /// The 10 core fact tables plus derived `entrypoints`.
 pub const ALL_FACT_TABLES: [&str; 11] = [
     "modules",
@@ -21,7 +24,7 @@ pub const ALL_FACT_TABLES: [&str; 11] = [
 ];
 
 /// All tables in reverse foreign-key drop order.
-pub const ALL_TABLES: [&str; 13] = [
+pub const ALL_TABLES: [&str; 14] = [
     "entrypoints",
     "dynamic_escapes",
     "call_sites",
@@ -33,23 +36,49 @@ pub const ALL_TABLES: [&str; 13] = [
     "imports",
     "symbols",
     "modules",
+    "workspace_cache",
     "file_cache",
     "meta",
 ];
 
-/// Schema v2 SQLite DDL for the `pyward` fact store.
-pub const SCHEMA_SQL: &str = r"
-CREATE TABLE IF NOT EXISTS meta (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
+/// Names of all secondary indexes on the Schema v2 fact tables.
+pub const FACT_INDEX_NAMES: [&str; 12] = [
+    "idx_symbols_module",
+    "idx_imports_from_to",
+    "idx_imports_target",
+    "idx_reexports_target",
+    "idx_inherits_base",
+    "idx_decorators_target",
+    "idx_parameters_symbol",
+    "idx_refs_from",
+    "idx_refs_to",
+    "idx_call_sites_from",
+    "idx_call_sites_to",
+    "idx_dynamic_module",
+];
 
+/// Binary `postcard` cache tables for Pass 1 (`file_cache`) and Pass 2 (`workspace_cache`).
+pub const CACHE_SCHEMA_SQL: &str = r"
 CREATE TABLE IF NOT EXISTS file_cache (
     file_path    TEXT PRIMARY KEY,
     content_hash TEXT NOT NULL,
     module_id    TEXT NOT NULL,
     is_package   INTEGER NOT NULL CHECK (is_package IN (0, 1)),
-    raw_json     TEXT NOT NULL
+    raw_blob     BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workspace_cache (
+    id             INTEGER PRIMARY KEY CHECK (id = 1),
+    workspace_fp   TEXT NOT NULL,
+    workspace_blob BLOB NOT NULL
+);
+";
+
+/// Schema v2 SQLite DDL for `meta`, the 10 core fact tables, and derived `entrypoints`.
+pub const FACT_TABLES_SQL: &str = r"
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 
 -- 1. Python modules discovered in the workspace
@@ -205,7 +234,10 @@ CREATE TABLE IF NOT EXISTS entrypoints (
     pack      TEXT NOT NULL,
     PRIMARY KEY (symbol_id, pack)
 );
+";
 
+/// Secondary indexes on Schema v2 fact tables.
+pub const FACT_INDEXES_SQL: &str = r"
 CREATE INDEX IF NOT EXISTS idx_symbols_module ON symbols(module_id);
 CREATE INDEX IF NOT EXISTS idx_imports_from_to ON imports(from_module_id, to_module_id);
 CREATE INDEX IF NOT EXISTS idx_imports_target ON imports(target_symbol_id);
@@ -220,9 +252,14 @@ CREATE INDEX IF NOT EXISTS idx_call_sites_to ON call_sites(to_symbol_id);
 CREATE INDEX IF NOT EXISTS idx_dynamic_module ON dynamic_escapes(module_id);
 ";
 
-/// Initialize or migrate the SQLite fact database schema.
+/// Initialize or migrate the SQLite fact and cache database schema.
 pub fn init_db(conn: &Connection) -> Result<(), PywardError> {
-    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         PRAGMA synchronous = OFF;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -16384;",
+    )?;
 
     let existing_meta: Option<String> = conn
         .query_row(
@@ -248,13 +285,33 @@ pub fn init_db(conn: &Connection) -> Result<(), PywardError> {
                 conn.execute_batch(&format!("DROP TABLE IF EXISTS {table};"))?;
             }
             conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        } else {
+            let current_cache_fmt: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'cache_format';",
+                    [],
+                    |row| row.get(0),
+                )
+                .ok();
+            if current_cache_fmt.as_deref() != Some(CACHE_FORMAT_VERSION) {
+                conn.execute_batch(
+                    "DROP TABLE IF EXISTS workspace_cache;
+                     DROP TABLE IF EXISTS file_cache;",
+                )?;
+            }
         }
     }
 
-    conn.execute_batch(SCHEMA_SQL)?;
+    conn.execute_batch(FACT_TABLES_SQL)?;
+    conn.execute_batch(CACHE_SCHEMA_SQL)?;
+    conn.execute_batch(FACT_INDEXES_SQL)?;
     conn.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?1);",
         [SCHEMA_VERSION.to_string()],
+    )?;
+    conn.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('cache_format', ?1);",
+        [CACHE_FORMAT_VERSION],
     )?;
     Ok(())
 }

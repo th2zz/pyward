@@ -29,8 +29,8 @@ Pipeline order (`discovery` -> `extractor` -> `resolver` -> `store` -> `entrypoi
 
 - **`crates/pyward-core/src/` (Pure library — no stdout/stderr outside tests):**
   - **Pass 1 (Per-file AST extraction, SHA-256 cacheable):** `discovery.rs` (gitignored + `src/` layout discovery), `extractor.rs` (`ruff_python_parser` `0.17.6` + `rayon` -> `RawModuleFacts`), `models.rs` (`Raw*` and `Resolved*` structs), `error.rs` (`PywardError`).
-  - **Pass 2 & Persistence:** `resolver.rs` (whole-workspace linker: `reexports`, `imports`, `inherits`, `refs`, `call_sites`), `schema.rs` (`SCHEMA_VERSION = 2` DDL & migrations), `store.rs` (`FactStore`, `.pyward/cache.sqlite`, `PRAGMA query_only = ON`).
-  - **Evaluation & Formatting:** `entrypoints.rs` (`fastapi`, `pytest`, `pydantic`, `cli-main`, `pyproject-scripts`), `rules.rs` (YAML & `*_test.yaml` validation + `preset_capabilities_json()`), `globmatch.rs`, `engine.rs` (6 Tier 1 evaluators + Tier 2 SQL), `suppressions.rs`, `diffing.rs` (`git archive` `--diff`), `rule_tester.rs`, `diagnostics.rs` (`text`/`json`/`sarif`).
+  - **Pass 2 & Persistence:** `resolver.rs` (whole-workspace linker: `reexports`, `imports`, `inherits`, `refs`, `call_sites` -> `ResolvedWorkspace`), `schema.rs` (`SCHEMA_VERSION = 2` DDL, `postcard_v1` cache tables & migrations), `store.rs` (`FactStore`, `.pyward/cache.sqlite` binary `postcard` cache + lazy Schema v2 SQLite materialization, `PRAGMA query_only = ON`).
+  - **Evaluation & Formatting:** `entrypoints.rs` (in-memory `fastapi`, `pytest`, `pydantic`, `cli-main`, `pyproject-scripts` detection), `rules.rs` (YAML & `*_test.yaml` validation + `preset_capabilities_json()`), `globmatch.rs`, `engine.rs` (6 in-memory Tier 1 evaluators + lazy SQLite Tier 2 SQL), `suppressions.rs`, `diffing.rs` (`git archive` `--diff`), `rule_tester.rs`, `diagnostics.rs` (`text`/`json`/`sarif`).
 - **`crates/pyward-cli/src/main.rs`:** `clap` binary entrypoint implementing `check`, `test-rules`, `presets`, and `facts`.
 
 ## Repository Layout

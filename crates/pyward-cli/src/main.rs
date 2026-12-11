@@ -13,7 +13,7 @@ use pyward_core::rule_tester::run_rule_tests;
 use pyward_core::rules::{
     RuleSpec, capability_boundaries_json, load_rules, preset_capabilities_json,
 };
-use pyward_core::store::FactStore;
+use pyward_core::store::{FactStore, IndexOptions};
 use serde_json::{Map, Value, json};
 
 #[derive(Debug, Parser)]
@@ -372,7 +372,11 @@ fn run_check(args: &CheckArgs) -> i32 {
         }
     };
 
-    let stats = match store.index(&root, source_roots_slice, args.rebuild) {
+    let stats = match store.index_with_options(
+        &root,
+        source_roots_slice,
+        IndexOptions::in_memory(args.rebuild),
+    ) {
         Ok(stats) => stats,
         Err(exc) => {
             eprintln!("error: {exc}");

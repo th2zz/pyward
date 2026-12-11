@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+postcard.workspace = true
 rayon.workspace = true
 regex.workspace = true
 ruff_python_ast.workspace = true

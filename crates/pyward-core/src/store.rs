@@ -12,9 +12,37 @@ use sha2::{Digest, Sha256};
 use crate::discovery::{DiscoveredModule, discover_modules};
 use crate::error::PywardError;
 use crate::extractor::extract_file_facts;
-use crate::models::{IndexStats, RawModuleFacts, RawSymbol, ResolvedWorkspace};
+use crate::models::{EntrypointMap, IndexStats, RawModuleFacts, RawSymbol, ResolvedWorkspace};
 use crate::resolver::resolve_workspace;
-use crate::schema::{ALL_FACT_TABLES, init_db};
+use crate::schema::{ALL_FACT_TABLES, FACT_INDEX_NAMES, FACT_INDEXES_SQL, init_db};
+
+/// Configuration controlling indexing persistence and statistics behavior.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IndexOptions {
+    pub force: bool,
+    pub materialize_sqlite: bool,
+    pub compute_stats: bool,
+}
+
+impl IndexOptions {
+    /// Index, materialize all SQLite fact tables, and compute table statistics.
+    pub fn full(force: bool) -> Self {
+        Self {
+            force,
+            materialize_sqlite: true,
+            compute_stats: true,
+        }
+    }
+
+    /// Index into memory and binary cache without writing SQLite fact tables.
+    pub fn in_memory(force: bool) -> Self {
+        Self {
+            force,
+            materialize_sqlite: false,
+            compute_stats: false,
+        }
+    }
+}
 
 struct QueryOnlyGuard<'a>(&'a Connection);
 
@@ -24,8 +52,51 @@ impl Drop for QueryOnlyGuard<'_> {
     }
 }
 
+struct ForeignKeysDisabledGuard<'a>(&'a mut Connection);
+
+impl<'a> ForeignKeysDisabledGuard<'a> {
+    fn new(conn: &'a mut Connection) -> Result<Self, PywardError> {
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        Ok(Self(conn))
+    }
+
+    fn transaction(&mut self) -> Result<Transaction<'_>, rusqlite::Error> {
+        self.0.transaction()
+    }
+}
+
+impl Drop for ForeignKeysDisabledGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.execute_batch("PRAGMA foreign_keys = ON;");
+    }
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn compute_workspace_fingerprint(entries: &[(&str, &str, &str, bool)]) -> String {
+    let mut sorted: Vec<(&str, &str, &str, bool)> = entries.to_vec();
+    sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+    let mut hasher = Sha256::new();
+    for (file_path, content_hash, module_id, is_package) in sorted {
+        hasher.update(file_path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(content_hash.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(module_id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update([u8::from(is_package)]);
+        hasher.update(b"\n");
+    }
+    let digest = hasher.finalize();
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
         use std::fmt::Write;
@@ -84,18 +155,21 @@ fn sqlite_value_to_json(val: ValueRef<'_>) -> Value {
     }
 }
 
-struct CachedFileRow {
+type ExtractedMiss = Result<Option<(RawModuleFacts, Vec<u8>)>, String>;
+type CacheWriteRow = (String, String, String, i64, Vec<u8>);
+
+struct CachedFileMeta {
     content_hash: String,
     module_id: String,
     is_package: bool,
-    raw_json: String,
 }
 
-enum DiscoveryItem {
-    Cached {
-        facts: RawModuleFacts,
+enum ScannedFile {
+    CacheHit {
+        module: DiscoveredModule,
+        content_hash: String,
     },
-    Extract {
+    CacheMiss {
         module: DiscoveredModule,
         content_hash: String,
         source: String,
@@ -107,10 +181,48 @@ enum DiscoveryItem {
     },
 }
 
-/// Manages persistence and incremental caching of Python facts in SQLite.
+fn compute_in_memory_table_counts(
+    workspace: &ResolvedWorkspace,
+    entrypoints: &EntrypointMap,
+) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    counts.insert("modules".to_owned(), workspace.modules.len());
+    counts.insert("symbols".to_owned(), workspace.symbols.len());
+    counts.insert("imports".to_owned(), workspace.imports.len());
+    counts.insert("reexports".to_owned(), workspace.reexports.len());
+    counts.insert("inherits".to_owned(), workspace.inherits.len());
+    counts.insert("decorators".to_owned(), workspace.decorators.len());
+    counts.insert("parameters".to_owned(), workspace.parameters.len());
+    counts.insert("refs".to_owned(), workspace.refs.len());
+    counts.insert("call_sites".to_owned(), workspace.call_sites.len());
+    counts.insert(
+        "dynamic_escapes".to_owned(),
+        workspace.dynamic_escapes.len(),
+    );
+    counts.insert("entrypoints".to_owned(), entrypoints.len());
+    counts
+}
+
+fn compute_in_memory_ref_status_counts(workspace: &ResolvedWorkspace) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for key in ["resolved", "external", "dynamic", "unresolved"] {
+        counts.insert(key.to_owned(), 0);
+    }
+    for r in &workspace.refs {
+        *counts.entry(r.resolution_status.clone()).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// Manages persistence, binary `postcard` caching, and in-memory evaluation state.
 pub struct FactStore {
     conn: Connection,
     db_path_str: String,
+    workspace: Option<ResolvedWorkspace>,
+    workspace_fp: Option<String>,
+    entrypoints: EntrypointMap,
+    sqlite_facts_stale: bool,
+    sqlite_entrypoints_stale: bool,
 }
 
 impl FactStore {
@@ -131,6 +243,11 @@ impl FactStore {
         Ok(Self {
             conn,
             db_path_str: db_path.to_owned(),
+            workspace: None,
+            workspace_fp: None,
+            entrypoints: EntrypointMap::new(),
+            sqlite_facts_stale: false,
+            sqlite_entrypoints_stale: false,
         })
     }
 
@@ -138,8 +255,137 @@ impl FactStore {
         &self.db_path_str
     }
 
-    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
-        &mut self.conn
+    fn is_in_memory(&self) -> bool {
+        self.db_path_str == ":memory:"
+    }
+
+    /// Borrow the currently indexed in-memory workspace, if any.
+    pub fn workspace(&self) -> Option<&ResolvedWorkspace> {
+        self.workspace.as_ref()
+    }
+
+    /// Borrow the currently indexed workspace, loading `workspace_cache` from SQLite if needed.
+    pub fn workspace_or_load(&mut self) -> Result<&ResolvedWorkspace, PywardError> {
+        if self.workspace.is_none()
+            && let Ok((fp, blob)) = self.conn.query_row(
+                "SELECT workspace_fp, workspace_blob FROM workspace_cache WHERE id = 1;",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+        {
+            let ws: ResolvedWorkspace = postcard::from_bytes(&blob)?;
+            let sqlite_fp: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'sqlite_workspace_fp';",
+                    [],
+                    |row| row.get(0),
+                )
+                .ok();
+            self.sqlite_facts_stale = sqlite_fp.as_deref() != Some(fp.as_str());
+            if !self.sqlite_facts_stale {
+                self.entrypoints = self.load_entrypoints_from_sqlite()?;
+                self.sqlite_entrypoints_stale = false;
+            }
+            self.workspace = Some(ws);
+            self.workspace_fp = Some(fp);
+        }
+        self.workspace.as_ref().ok_or_else(|| {
+            PywardError::SqlQuery("Workspace not indexed; call FactStore::index first.".to_owned())
+        })
+    }
+
+    /// Borrow the in-memory derived entry-point map.
+    pub fn entrypoints(&self) -> &EntrypointMap {
+        &self.entrypoints
+    }
+
+    pub(crate) fn update_entrypoints(
+        &mut self,
+        requested_packs: &[String],
+        detected: EntrypointMap,
+    ) -> Result<usize, PywardError> {
+        let requested_set: BTreeSet<&str> = requested_packs.iter().map(String::as_str).collect();
+        self.entrypoints
+            .retain(|(_, pack), _| !requested_set.contains(pack.as_str()));
+        let inserted_count = detected.len();
+        self.entrypoints.extend(detected);
+
+        if self.sqlite_facts_stale {
+            self.sqlite_entrypoints_stale = true;
+        } else {
+            let tx = self.conn.transaction()?;
+            {
+                let mut del_stmt = tx.prepare("DELETE FROM entrypoints WHERE pack = ?1;")?;
+                for pack in requested_packs {
+                    del_stmt.execute([pack])?;
+                }
+            }
+            {
+                let mut ins_stmt = tx.prepare(
+                    "INSERT OR REPLACE INTO entrypoints(symbol_id, reason, pack) VALUES (?1, ?2, ?3);",
+                )?;
+                for ((sid, pack), reason) in &self.entrypoints {
+                    if requested_set.contains(pack.as_str()) {
+                        ins_stmt.execute(params![sid, reason, pack])?;
+                    }
+                }
+            }
+            tx.commit()?;
+            self.sqlite_entrypoints_stale = false;
+        }
+
+        Ok(inserted_count)
+    }
+
+    /// Materialize the Schema v2 fact tables and entrypoints into SQLite if stale.
+    pub fn ensure_sqlite_materialized(&mut self) -> Result<(), PywardError> {
+        if self.sqlite_facts_stale {
+            let Some(workspace) = self.workspace.as_ref() else {
+                return Ok(());
+            };
+            let fp = self.workspace_fp.as_deref().unwrap_or("");
+            let drop_indexes = workspace.symbols.len() + workspace.refs.len() > 2_000;
+            {
+                let mut fk_guard = ForeignKeysDisabledGuard::new(&mut self.conn)?;
+                let tx = fk_guard.transaction()?;
+                if drop_indexes {
+                    for idx in FACT_INDEX_NAMES {
+                        tx.execute_batch(&format!("DROP INDEX IF EXISTS {idx};"))?;
+                    }
+                }
+                write_workspace_facts(&tx, workspace)?;
+                if drop_indexes {
+                    tx.execute_batch(FACT_INDEXES_SQL)?;
+                }
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES ('sqlite_workspace_fp', ?1);",
+                    [fp],
+                )?;
+                tx.commit()?;
+            }
+            self.sqlite_facts_stale = false;
+            if !self.entrypoints.is_empty() {
+                self.sqlite_entrypoints_stale = true;
+            }
+        }
+
+        if self.sqlite_entrypoints_stale {
+            let tx = self.conn.transaction()?;
+            tx.execute("DELETE FROM entrypoints;", [])?;
+            {
+                let mut ins_stmt = tx.prepare(
+                    "INSERT OR REPLACE INTO entrypoints(symbol_id, reason, pack) VALUES (?1, ?2, ?3);",
+                )?;
+                for ((sid, pack), reason) in &self.entrypoints {
+                    ins_stmt.execute(params![sid, reason, pack])?;
+                }
+            }
+            tx.commit()?;
+            self.sqlite_entrypoints_stale = false;
+        }
+
+        Ok(())
     }
 
     /// Return row counts for the 10 core fact tables plus `entrypoints`.
@@ -196,24 +442,36 @@ impl FactStore {
         Ok((columns, rows_out))
     }
 
-    /// Incrementally extract, cross-link, and persist workspace facts into SQLite.
+    /// Incrementally extract, cross-link, and persist workspace facts (full SQLite + stats).
     pub fn index(
         &mut self,
         root: &Path,
         source_roots: Option<&[PathBuf]>,
         force: bool,
     ) -> Result<IndexStats, PywardError> {
+        self.index_with_options(root, source_roots, IndexOptions::full(force))
+    }
+
+    /// Incrementally extract and cross-link workspace facts with configurable persistence.
+    pub fn index_with_options(
+        &mut self,
+        root: &Path,
+        source_roots: Option<&[PathBuf]>,
+        opts: IndexOptions,
+    ) -> Result<IndexStats, PywardError> {
         let started = Instant::now();
         let discovered = discover_modules(root, source_roots)?;
 
-        let mut cached_rows: HashMap<String, CachedFileRow> = HashMap::new();
-        if force {
+        let mut cached_meta: HashMap<String, CachedFileMeta> = HashMap::new();
+        if opts.force {
             let tx = self.conn.transaction()?;
             tx.execute("DELETE FROM file_cache;", [])?;
+            tx.execute("DELETE FROM workspace_cache;", [])?;
+            tx.execute("DELETE FROM meta WHERE key = 'sqlite_workspace_fp';", [])?;
             tx.commit()?;
         } else {
             let mut stmt = self.conn.prepare(
-                "SELECT file_path, content_hash, module_id, is_package, raw_json FROM file_cache;",
+                "SELECT file_path, content_hash, module_id, is_package FROM file_cache;",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
@@ -221,14 +479,12 @@ impl FactStore {
                 let content_hash: String = row.get(1)?;
                 let module_id: String = row.get(2)?;
                 let is_pkg_int: i64 = row.get(3)?;
-                let raw_json: String = row.get(4)?;
-                cached_rows.insert(
+                cached_meta.insert(
                     file_path,
-                    CachedFileRow {
+                    CachedFileMeta {
                         content_hash,
                         module_id,
                         is_package: is_pkg_int != 0,
-                        raw_json,
                     },
                 );
             }
@@ -236,141 +492,305 @@ impl FactStore {
 
         let discovered_paths: BTreeSet<&str> =
             discovered.iter().map(|m| m.file_path.as_str()).collect();
-        let mut deleted_paths: Vec<String> = cached_rows
+        let mut deleted_paths: Vec<String> = cached_meta
             .keys()
             .filter(|path| !discovered_paths.contains(path.as_str()))
             .cloned()
             .collect();
-        deleted_paths.sort();
 
-        let mut cache_hits = 0usize;
-        let mut cache_misses = 0usize;
-        let mut items = Vec::with_capacity(discovered.len());
-
-        for mod_info in &discovered {
-            let raw_bytes = match fs::read(&mod_info.abs_path) {
-                Ok(bytes) => bytes,
-                Err(exc) => {
-                    items.push(DiscoveryItem::Error {
-                        file_path: mod_info.file_path.clone(),
-                        message: format!("{}: {exc}", mod_info.file_path),
-                        was_cached: false,
-                    });
-                    continue;
+        let scanned: Vec<ScannedFile> = discovered
+            .par_iter()
+            .map(|mod_info| {
+                let raw_bytes = match fs::read(&mod_info.abs_path) {
+                    Ok(bytes) => bytes,
+                    Err(exc) => {
+                        return ScannedFile::Error {
+                            file_path: mod_info.file_path.clone(),
+                            message: format!("{}: {exc}", mod_info.file_path),
+                            was_cached: cached_meta.contains_key(&mod_info.file_path),
+                        };
+                    }
+                };
+                let content_hash = sha256_hex(&raw_bytes);
+                if let Some(meta) = cached_meta.get(&mod_info.file_path)
+                    && meta.content_hash == content_hash
+                    && meta.module_id == mod_info.module_id
+                    && meta.is_package == mod_info.is_package
+                {
+                    return ScannedFile::CacheHit {
+                        module: mod_info.clone(),
+                        content_hash,
+                    };
                 }
-            };
-
-            let content_hash = sha256_hex(&raw_bytes);
-            if let Some(cached) = cached_rows.get(&mod_info.file_path)
-                && cached.content_hash == content_hash
-                && cached.module_id == mod_info.module_id
-                && cached.is_package == mod_info.is_package
-            {
-                let facts: RawModuleFacts = serde_json::from_str(&cached.raw_json)?;
-                cache_hits += 1;
-                items.push(DiscoveryItem::Cached { facts });
-                continue;
-            }
-
-            cache_misses += 1;
-            match String::from_utf8(raw_bytes) {
-                Ok(source) => {
-                    items.push(DiscoveryItem::Extract {
+                match String::from_utf8(raw_bytes) {
+                    Ok(source) => ScannedFile::CacheMiss {
                         module: mod_info.clone(),
                         content_hash,
                         source,
-                    });
-                }
-                Err(exc) => {
-                    items.push(DiscoveryItem::Error {
+                    },
+                    Err(exc) => ScannedFile::Error {
                         file_path: mod_info.file_path.clone(),
                         message: format!("{}: {exc}", mod_info.file_path),
-                        was_cached: cached_rows.contains_key(&mod_info.file_path),
-                    });
+                        was_cached: cached_meta.contains_key(&mod_info.file_path),
+                    },
                 }
-            }
-        }
-
-        let extracted_results: Vec<Result<Option<RawModuleFacts>, String>> = items
-            .par_iter()
-            .map(|item| match item {
-                DiscoveryItem::Extract {
-                    module,
-                    content_hash,
-                    source,
-                } => extract_file_facts(
-                    &module.file_path,
-                    source,
-                    &module.module_id,
-                    module.is_package,
-                    content_hash,
-                )
-                .map(Some)
-                .map_err(|err| format!("{}: {err}", module.file_path)),
-                DiscoveryItem::Cached { .. } | DiscoveryItem::Error { .. } => Ok(None),
             })
             .collect();
 
-        let mut raw_modules = Vec::with_capacity(discovered.len());
-        let mut updated_cache: Vec<(String, String, String, i64, String)> = Vec::new();
+        let mut cache_hits = 0usize;
+        let mut cache_misses = 0usize;
         let mut parse_errors = Vec::new();
+        let mut fp_entries: Vec<(&str, &str, &str, bool)> = Vec::with_capacity(scanned.len());
 
-        for (item, extracted) in items.into_iter().zip(extracted_results) {
+        for item in &scanned {
             match item {
-                DiscoveryItem::Cached { facts } => raw_modules.push(facts),
-                DiscoveryItem::Error {
+                ScannedFile::CacheHit {
+                    module,
+                    content_hash,
+                } => {
+                    cache_hits += 1;
+                    fp_entries.push((
+                        module.file_path.as_str(),
+                        content_hash.as_str(),
+                        module.module_id.as_str(),
+                        module.is_package,
+                    ));
+                }
+                ScannedFile::CacheMiss {
+                    module,
+                    content_hash,
+                    ..
+                } => {
+                    cache_misses += 1;
+                    fp_entries.push((
+                        module.file_path.as_str(),
+                        content_hash.as_str(),
+                        module.module_id.as_str(),
+                        module.is_package,
+                    ));
+                }
+                ScannedFile::Error {
                     file_path,
                     message,
                     was_cached,
                 } => {
-                    parse_errors.push(message);
-                    if was_cached {
-                        deleted_paths.push(file_path);
+                    cache_misses += 1;
+                    parse_errors.push(message.clone());
+                    if *was_cached {
+                        deleted_paths.push(file_path.clone());
                     }
                 }
-                DiscoveryItem::Extract {
-                    module,
-                    content_hash,
-                    ..
-                } => match extracted {
-                    Ok(Some(facts)) => {
-                        let raw_json = serde_json::to_string(&facts)?;
-                        updated_cache.push((
-                            module.file_path,
-                            content_hash,
-                            module.module_id,
-                            i64::from(module.is_package),
-                            raw_json,
-                        ));
-                        raw_modules.push(facts);
-                    }
-                    Ok(None) => {}
-                    Err(msg) => {
-                        parse_errors.push(msg);
-                        if cached_rows.contains_key(&module.file_path) {
-                            deleted_paths.push(module.file_path);
-                        }
-                    }
-                },
             }
         }
+        deleted_paths.sort();
 
-        let existing_mod_count_i64: i64 =
-            self.conn
-                .query_row("SELECT COUNT(*) FROM modules;", [], |row| row.get(0))?;
-        let existing_mod_count = usize::try_from(existing_mod_count_i64).unwrap_or(0);
+        let workspace_fp = compute_workspace_fingerprint(&fp_entries);
+        let warm_unchanged = !opts.force && cache_misses == 0 && deleted_paths.is_empty();
 
-        let needs_relink = force
-            || cache_misses > 0
-            || !deleted_paths.is_empty()
-            || existing_mod_count != raw_modules.len();
+        if warm_unchanged {
+            let mut loaded_from_disk = false;
+            if self.workspace.is_none() || self.workspace_fp.as_deref() != Some(&workspace_fp) {
+                if let Ok(blob) = self.conn.query_row(
+                    "SELECT workspace_blob FROM workspace_cache WHERE id = 1 AND workspace_fp = ?1;",
+                    [&workspace_fp],
+                    |row| row.get::<_, Vec<u8>>(0),
+                ) && let Ok(ws) = postcard::from_bytes::<ResolvedWorkspace>(&blob)
+                {
+                    self.workspace = Some(ws);
+                    self.workspace_fp = Some(workspace_fp.clone());
+                    loaded_from_disk = true;
+                } else {
+                    let hit_paths: BTreeSet<&str> = scanned
+                        .iter()
+                        .filter_map(|s| match s {
+                            ScannedFile::CacheHit { module, .. } => Some(module.file_path.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    let raw_modules = self.load_cached_raw_modules(&hit_paths, &scanned)?;
+                    let ws = resolve_workspace(&raw_modules);
+                    if !self.is_in_memory() {
+                        let ws_blob = postcard::to_allocvec(&ws)?;
+                        self.conn.execute(
+                            "INSERT OR REPLACE INTO workspace_cache(id, workspace_fp, workspace_blob) VALUES (1, ?1, ?2);",
+                            params![workspace_fp, ws_blob],
+                        )?;
+                    }
+                    self.workspace = Some(ws);
+                    self.workspace_fp = Some(workspace_fp.clone());
+                    self.entrypoints.clear();
+                }
+            }
 
-        if needs_relink {
+            let sqlite_fp: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'sqlite_workspace_fp';",
+                    [],
+                    |row| row.get(0),
+                )
+                .ok();
+            if sqlite_fp.as_deref() == Some(workspace_fp.as_str()) {
+                self.sqlite_facts_stale = false;
+                self.sqlite_entrypoints_stale = false;
+                if loaded_from_disk {
+                    self.entrypoints = self.load_entrypoints_from_sqlite()?;
+                }
+            } else {
+                self.sqlite_facts_stale = true;
+                self.sqlite_entrypoints_stale = !self.entrypoints.is_empty();
+            }
+        } else {
+            let extracted_misses: Vec<ExtractedMiss> = scanned
+                .par_iter()
+                .map(|item| match item {
+                    ScannedFile::CacheMiss {
+                        module,
+                        content_hash,
+                        source,
+                    } => {
+                        let facts = extract_file_facts(
+                            &module.file_path,
+                            source,
+                            &module.module_id,
+                            module.is_package,
+                            content_hash,
+                        )
+                        .map_err(|err| format!("{}: {err}", module.file_path))?;
+                        let blob = postcard::to_allocvec(&facts)
+                            .map_err(|err| format!("{}: {err}", module.file_path))?;
+                        Ok(Some((facts, blob)))
+                    }
+                    ScannedFile::CacheHit { .. } | ScannedFile::Error { .. } => Ok(None),
+                })
+                .collect();
+
+            let hit_blobs: HashMap<String, Vec<u8>> = if cache_hits > 0 {
+                let hit_paths: BTreeSet<&str> = scanned
+                    .iter()
+                    .filter_map(|s| match s {
+                        ScannedFile::CacheHit { module, .. } => Some(module.file_path.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                self.load_cached_blobs(&hit_paths)?
+            } else {
+                HashMap::new()
+            };
+
+            let deserialized_hits: Vec<Result<Option<RawModuleFacts>, PywardError>> = scanned
+                .par_iter()
+                .map(|item| match item {
+                    ScannedFile::CacheHit { module, .. } => {
+                        let bytes = hit_blobs.get(&module.file_path).ok_or_else(|| {
+                            PywardError::SqlQuery(format!(
+                                "Missing file_cache blob for '{}'",
+                                module.file_path
+                            ))
+                        })?;
+                        let facts = postcard::from_bytes::<RawModuleFacts>(bytes)?;
+                        Ok(Some(facts))
+                    }
+                    _ => Ok(None),
+                })
+                .collect();
+
+            let mut raw_modules = Vec::with_capacity(discovered.len());
+            let mut updated_cache: Vec<CacheWriteRow> = Vec::new();
+
+            for ((item, miss_res), hit_res) in scanned
+                .into_iter()
+                .zip(extracted_misses)
+                .zip(deserialized_hits)
+            {
+                match item {
+                    ScannedFile::CacheHit { .. } => {
+                        if let Some(facts) = hit_res? {
+                            raw_modules.push(facts);
+                        }
+                    }
+                    ScannedFile::CacheMiss {
+                        module,
+                        content_hash,
+                        ..
+                    } => match miss_res {
+                        Ok(Some((facts, blob))) => {
+                            updated_cache.push((
+                                module.file_path,
+                                content_hash,
+                                module.module_id,
+                                i64::from(module.is_package),
+                                blob,
+                            ));
+                            raw_modules.push(facts);
+                        }
+                        Ok(None) => {}
+                        Err(msg) => {
+                            parse_errors.push(msg);
+                            if cached_meta.contains_key(&module.file_path) {
+                                deleted_paths.push(module.file_path);
+                            }
+                        }
+                    },
+                    ScannedFile::Error { .. } => {}
+                }
+            }
+
+            let actual_entries: Vec<(&str, &str, &str, bool)> = raw_modules
+                .iter()
+                .map(|m| {
+                    (
+                        m.file_path.as_str(),
+                        m.content_hash.as_str(),
+                        m.module_id.as_str(),
+                        m.is_package,
+                    )
+                })
+                .collect();
+            let actual_workspace_fp = compute_workspace_fingerprint(&actual_entries);
             let workspace = resolve_workspace(&raw_modules);
-            let tx = self.conn.transaction()?;
-            write_workspace(&tx, &workspace, &updated_cache, &deleted_paths)?;
-            tx.commit()?;
+            let ws_blob = if self.is_in_memory() {
+                None
+            } else {
+                Some(postcard::to_allocvec(&workspace)?)
+            };
+
+            {
+                let tx = self.conn.transaction()?;
+                write_cache_updates(
+                    &tx,
+                    &updated_cache,
+                    &deleted_paths,
+                    ws_blob
+                        .as_deref()
+                        .map(|b| (actual_workspace_fp.as_str(), b)),
+                )?;
+                tx.commit()?;
+            }
+
+            self.workspace = Some(workspace);
+            self.workspace_fp = Some(actual_workspace_fp);
+            self.entrypoints.clear();
+            self.sqlite_facts_stale = true;
+            self.sqlite_entrypoints_stale = false;
         }
+
+        if opts.materialize_sqlite {
+            self.ensure_sqlite_materialized()?;
+        }
+
+        let (table_counts, ref_status_counts) = if opts.compute_stats {
+            if let Some(ws) = self.workspace.as_ref() {
+                (
+                    compute_in_memory_table_counts(ws, &self.entrypoints),
+                    compute_in_memory_ref_status_counts(ws),
+                )
+            } else {
+                (BTreeMap::new(), BTreeMap::new())
+            }
+        } else {
+            (BTreeMap::new(), BTreeMap::new())
+        };
 
         let elapsed_ms = (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
         Ok(IndexStats {
@@ -379,19 +799,87 @@ impl FactStore {
             cache_misses,
             deleted_files: deleted_paths.len(),
             parse_errors,
-            table_counts: self.get_table_counts()?,
-            ref_status_counts: self.get_ref_status_counts()?,
+            table_counts,
+            ref_status_counts,
             elapsed_ms,
             db_path: self.db_path_str.clone(),
         })
     }
+
+    fn load_cached_blobs(
+        &self,
+        hit_paths: &BTreeSet<&str>,
+    ) -> Result<HashMap<String, Vec<u8>>, PywardError> {
+        let mut blobs = HashMap::with_capacity(hit_paths.len());
+        if hit_paths.is_empty() {
+            return Ok(blobs);
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT file_path, raw_blob FROM file_cache;")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let file_path: String = row.get(0)?;
+            if hit_paths.contains(file_path.as_str()) {
+                let raw_blob: Vec<u8> = row.get(1)?;
+                blobs.insert(file_path, raw_blob);
+            }
+        }
+        Ok(blobs)
+    }
+
+    fn load_cached_raw_modules(
+        &self,
+        hit_paths: &BTreeSet<&str>,
+        scanned: &[ScannedFile],
+    ) -> Result<Vec<RawModuleFacts>, PywardError> {
+        let blobs = self.load_cached_blobs(hit_paths)?;
+        let decoded: Vec<Result<Option<RawModuleFacts>, PywardError>> = scanned
+            .par_iter()
+            .map(|item| match item {
+                ScannedFile::CacheHit { module, .. } => {
+                    let bytes = blobs.get(&module.file_path).ok_or_else(|| {
+                        PywardError::SqlQuery(format!(
+                            "Missing file_cache blob for '{}'",
+                            module.file_path
+                        ))
+                    })?;
+                    Ok(Some(postcard::from_bytes::<RawModuleFacts>(bytes)?))
+                }
+                _ => Ok(None),
+            })
+            .collect();
+
+        let mut out = Vec::with_capacity(hit_paths.len());
+        for entry in decoded {
+            if let Some(facts) = entry? {
+                out.push(facts);
+            }
+        }
+        Ok(out)
+    }
+
+    fn load_entrypoints_from_sqlite(&self) -> Result<EntrypointMap, PywardError> {
+        let mut map = EntrypointMap::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT symbol_id, pack, reason FROM entrypoints;")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let sid: String = row.get(0)?;
+            let pack: String = row.get(1)?;
+            let reason: String = row.get(2)?;
+            map.insert((sid, pack), reason);
+        }
+        Ok(map)
+    }
 }
 
-fn write_workspace(
+fn write_cache_updates(
     tx: &Transaction<'_>,
-    workspace: &ResolvedWorkspace,
-    updated_cache: &[(String, String, String, i64, String)],
+    updated_cache: &[CacheWriteRow],
     deleted_paths: &[String],
+    workspace_cache: Option<(&str, &[u8])>,
 ) -> Result<(), PywardError> {
     if !deleted_paths.is_empty() {
         let mut del_stmt = tx.prepare("DELETE FROM file_cache WHERE file_path = ?1;")?;
@@ -402,20 +890,34 @@ fn write_workspace(
 
     if !updated_cache.is_empty() {
         let mut cache_stmt = tx.prepare(
-            "INSERT OR REPLACE INTO file_cache(file_path, content_hash, module_id, is_package, raw_json) \
+            "INSERT OR REPLACE INTO file_cache(file_path, content_hash, module_id, is_package, raw_blob) \
              VALUES (?1, ?2, ?3, ?4, ?5);",
         )?;
-        for (file_path, content_hash, module_id, is_package, raw_json) in updated_cache {
+        for (file_path, content_hash, module_id, is_package, raw_blob) in updated_cache {
             cache_stmt.execute(params![
                 file_path,
                 content_hash,
                 module_id,
                 is_package,
-                raw_json
+                raw_blob
             ])?;
         }
     }
 
+    if let Some((workspace_fp, workspace_blob)) = workspace_cache {
+        tx.execute(
+            "INSERT OR REPLACE INTO workspace_cache(id, workspace_fp, workspace_blob) VALUES (1, ?1, ?2);",
+            params![workspace_fp, workspace_blob],
+        )?;
+    }
+    tx.execute("DELETE FROM meta WHERE key = 'sqlite_workspace_fp';", [])?;
+    Ok(())
+}
+
+fn write_workspace_facts(
+    tx: &Transaction<'_>,
+    workspace: &ResolvedWorkspace,
+) -> Result<(), PywardError> {
     for table in [
         "entrypoints",
         "dynamic_escapes",
@@ -662,8 +1164,8 @@ mod tests {
     use rusqlite::Connection;
     use tempfile::TempDir;
 
-    use super::FactStore;
-    use crate::schema::SCHEMA_VERSION;
+    use super::{FactStore, IndexOptions};
+    use crate::schema::{CACHE_FORMAT_VERSION, SCHEMA_VERSION};
 
     #[test]
     fn warm_cache_matches_cold_rebuild_and_evicts_deleted_files() {
@@ -739,5 +1241,113 @@ mod tests {
             .query("SELECT value FROM meta WHERE key = 'schema_version';")
             .unwrap();
         assert_eq!(rows[0][0], serde_json::json!(SCHEMA_VERSION.to_string()));
+    }
+
+    #[test]
+    fn migrates_legacy_raw_json_cache_preserving_schema_v2() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join("mod_a.py"), "def f():\n    return 1\n").unwrap();
+        let db_path = root.join(".pyward/cache.sqlite");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta(key, value) VALUES ('schema_version', '2');
+                 CREATE TABLE file_cache (
+                     file_path TEXT PRIMARY KEY,
+                     content_hash TEXT NOT NULL,
+                     module_id TEXT NOT NULL,
+                     is_package INTEGER NOT NULL,
+                     raw_json TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+        }
+        let mut store = FactStore::open(db_path.to_str().unwrap()).unwrap();
+        let (_, ver_rows) = store
+            .query("SELECT value FROM meta WHERE key = 'schema_version';")
+            .unwrap();
+        assert_eq!(
+            ver_rows[0][0],
+            serde_json::json!(SCHEMA_VERSION.to_string())
+        );
+        let (_, fmt_rows) = store
+            .query("SELECT value FROM meta WHERE key = 'cache_format';")
+            .unwrap();
+        assert_eq!(fmt_rows[0][0], serde_json::json!(CACHE_FORMAT_VERSION));
+
+        let stats = store.index(root, None, false).unwrap();
+        assert_eq!(stats.total_files, 1);
+        assert_eq!(stats.cache_misses, 1);
+    }
+
+    #[test]
+    fn lazy_in_memory_mode_skips_sqlite_fact_writes_until_materialized() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join("alpha.py"), "def hi():\n    return 42\n").unwrap();
+        fs::write(root.join("beta.py"), "import alpha\n").unwrap();
+
+        let db_path = root.join(".pyward/cache.sqlite");
+        let mut store = FactStore::open(db_path.to_str().unwrap()).unwrap();
+        let stats = store
+            .index_with_options(root, None, IndexOptions::in_memory(false))
+            .unwrap();
+        assert_eq!(stats.total_files, 2);
+        assert!(stats.table_counts.is_empty());
+        assert_eq!(store.workspace().unwrap().modules.len(), 2);
+
+        let (_, before) = store.query("SELECT COUNT(*) FROM modules;").unwrap();
+        assert_eq!(before[0][0], serde_json::json!(0));
+
+        store.ensure_sqlite_materialized().unwrap();
+        let (_, after) = store.query("SELECT COUNT(*) FROM modules;").unwrap();
+        assert_eq!(after[0][0], serde_json::json!(2));
+        let (_, fp_rows) = store
+            .query("SELECT value FROM meta WHERE key = 'sqlite_workspace_fp';")
+            .unwrap();
+        assert_eq!(fp_rows.len(), 1);
+    }
+
+    #[test]
+    fn workspace_cache_warm_hit_across_store_reopen() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.py"), "def foo():\n    return 1\n").unwrap();
+        fs::write(root.join("b.py"), "import a\nx = a.foo()\n").unwrap();
+
+        let db_path = root.join(".pyward/cache.sqlite");
+        let db_str = db_path.to_str().unwrap();
+
+        let first_ws = {
+            let mut store = FactStore::open(db_str).unwrap();
+            let stats = store
+                .index_with_options(root, None, IndexOptions::in_memory(false))
+                .unwrap();
+            assert_eq!(stats.cache_hits, 0);
+            assert_eq!(stats.cache_misses, 2);
+            store.workspace().unwrap().clone()
+        };
+
+        {
+            let mut reopened = FactStore::open(db_str).unwrap();
+            let stats = reopened
+                .index_with_options(root, None, IndexOptions::in_memory(false))
+                .unwrap();
+            assert_eq!(stats.cache_hits, 2);
+            assert_eq!(stats.cache_misses, 0);
+            assert_eq!(reopened.workspace().unwrap(), &first_ws);
+        }
+
+        fs::write(root.join("b.py"), "import a\nx = a.foo() + 1\n").unwrap();
+        let mut reopened2 = FactStore::open(db_str).unwrap();
+        let inc = reopened2
+            .index_with_options(root, None, IndexOptions::in_memory(false))
+            .unwrap();
+        assert_eq!(inc.cache_hits, 1);
+        assert_eq!(inc.cache_misses, 1);
+        assert_eq!(reopened2.workspace().unwrap().modules.len(), 2);
     }
 }

@@ -12,6 +12,9 @@ pub enum PywardError {
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
 
+    #[error("Cache serialization error: {0}")]
+    Cache(#[from] postcard::Error),
+
     #[error("Invalid path: {0}")]
     InvalidPath(String),
 

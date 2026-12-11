@@ -252,10 +252,25 @@ pub struct ResolvedCallSite {
     pub col: usize,
 }
 
-/// Whole-workspace Pass 2 resolved facts ready for SQLite insertion.
+/// Pass 2 resolved module metadata mirroring the `modules` fact table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedModule {
+    pub module_id: String,
+    pub file_path: String,
+    pub is_package: bool,
+    pub content_hash: String,
+    pub has_explicit_all: bool,
+    pub has_dynamic_all: bool,
+    pub has_main_guard: bool,
+}
+
+/// Derived entry-point map keyed by `(symbol_id, pack)` -> `reason`.
+pub type EntrypointMap = BTreeMap<(String, String), String>;
+
+/// Whole-workspace Pass 2 resolved facts ready for in-memory evaluation or SQLite insertion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedWorkspace {
-    pub modules: Vec<RawModuleFacts>,
+    pub modules: Vec<ResolvedModule>,
     pub symbols: Vec<RawSymbol>,
     pub imports: Vec<ResolvedImport>,
     pub reexports: Vec<ResolvedReexport>,

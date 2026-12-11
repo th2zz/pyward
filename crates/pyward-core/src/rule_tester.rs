@@ -8,7 +8,7 @@ use crate::diagnostics::Diagnostic;
 use crate::engine::evaluate_rule;
 use crate::error::PywardError;
 use crate::rules::{RuleSpec, RuleTestExpect};
-use crate::store::FactStore;
+use crate::store::{FactStore, IndexOptions};
 
 /// Result of executing one pass or fail rule fixture.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,7 +97,7 @@ pub fn run_rule_tests(rules: &[RuleSpec]) -> Result<RuleTestReport, PywardError>
             write_fixture_files(tmp_root, &case.files)?;
 
             let mut store = FactStore::open(":memory:")?;
-            let stats = store.index(tmp_root, None, false)?;
+            let stats = store.index_with_options(tmp_root, None, IndexOptions::in_memory(false))?;
             if !stats.parse_errors.is_empty() {
                 results.push(FixtureResult {
                     rule_id: rule.id.clone(),
@@ -147,7 +147,7 @@ pub fn run_rule_tests(rules: &[RuleSpec]) -> Result<RuleTestReport, PywardError>
             write_fixture_files(tmp_root, &case.files)?;
 
             let mut store = FactStore::open(":memory:")?;
-            let stats = store.index(tmp_root, None, false)?;
+            let stats = store.index_with_options(tmp_root, None, IndexOptions::in_memory(false))?;
             if !stats.parse_errors.is_empty() {
                 results.push(FixtureResult {
                     rule_id: rule.id.clone(),

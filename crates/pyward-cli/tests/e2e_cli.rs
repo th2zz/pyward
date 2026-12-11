@@ -454,3 +454,42 @@ fn pre_commit_hook_manifest_matches_python_and_rule_yaml() {
     assert!(test_rules_re.is_match(".pyward/rules/boundary.yaml"));
     assert!(!test_rules_re.is_match("pkg/mod.py"));
 }
+
+#[test]
+fn check_then_facts_sql_transitions_lazily_on_disk() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("pkg")).unwrap();
+    fs::write(root.join("pkg/__init__.py"), "").unwrap();
+    fs::write(root.join("pkg/a.py"), "def ok():\n    return 1\n").unwrap();
+    fs::write(root.join("pkg/b.py"), "import pkg.a\n").unwrap();
+    fs::create_dir_all(root.join(".pyward/rules")).unwrap();
+    fs::write(
+        root.join(".pyward/rules/r.yaml"),
+        "id: no-a\nkind: forbid_import_path\nfrom: [pkg.b]\nto: [pkg.a]\nmessage: m\n",
+    )
+    .unwrap();
+
+    let check_out = Command::new(pyward_bin())
+        .arg("check")
+        .arg(root)
+        .args(["--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(check_out.status.code(), Some(1));
+
+    let facts_out = Command::new(pyward_bin())
+        .arg("facts")
+        .arg(root)
+        .args(["--sql", "SELECT COUNT(*) AS n FROM modules", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        facts_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&facts_out.stderr)
+    );
+    let facts_json: Value = serde_json::from_slice(&facts_out.stdout).unwrap();
+    assert_eq!(facts_json["rows"][0]["n"], 3);
+}

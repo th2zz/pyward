@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use crate::models::{
     RawDynamicEscape, RawImport, RawModuleFacts, RawSymbol, ResolvedCallSite, ResolvedDecorator,
-    ResolvedImport, ResolvedInherit, ResolvedParameter, ResolvedReexport, ResolvedRef,
-    ResolvedWorkspace,
+    ResolvedImport, ResolvedInherit, ResolvedModule, ResolvedParameter, ResolvedReexport,
+    ResolvedRef, ResolvedWorkspace,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -700,8 +700,21 @@ pub fn resolve_workspace(raw_modules: &[RawModuleFacts]) -> ResolvedWorkspace {
         }
     }
 
+    let modules = raw_modules
+        .iter()
+        .map(|m| ResolvedModule {
+            module_id: m.module_id.clone(),
+            file_path: m.file_path.clone(),
+            is_package: m.is_package,
+            content_hash: m.content_hash.clone(),
+            has_explicit_all: m.has_explicit_all,
+            has_dynamic_all: m.has_dynamic_all,
+            has_main_guard: m.has_main_guard,
+        })
+        .collect();
+
     ResolvedWorkspace {
-        modules: raw_modules.to_vec(),
+        modules,
         symbols: all_symbols,
         imports: resolved_imports,
         reexports: resolved_reexports,

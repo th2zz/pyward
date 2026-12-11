@@ -12,11 +12,11 @@ Correct cross-file Python static analysis (imports, `__init__.py` re-exports, al
 Separate indexing into two strict passes backed by SQLite Schema v2 (`SCHEMA_VERSION = 2` in [schema.rs](../../crates/pyward-core/src/schema.rs)):
 
 1. **Pass 1 (`discovery.rs`, `extractor.rs`) — Per-file AST extraction cached by SHA-256:**
-   - Produces self-contained `RawModuleFacts` JSON cached per file in `file_cache(file_path, content_hash, module_id, is_package, raw_json)`.
+   - Produces self-contained `RawModuleFacts` binary-cached (`postcard`) per file in `file_cache(file_path, content_hash, module_id, is_package, raw_blob)`.
    - Kept decoupled from Pass 2 linking, SQLite queries, and CLI printing (enforced by crate separation and `pyward-core` stdout/stderr deny lints; Stage 1 `.pyward/rules/architecture.yaml` was retired at R5).
-2. **Pass 2 (`resolver.rs`) — Whole-workspace cross-file linking + atomic SQLite write (`store.rs`):**
-   - Links all active `RawModuleFacts` in memory, resolving transitive `__init__.py` re-exports (with cycle guards), local/module import bindings, inheritance hierarchies, decorators, parameter annotations/defaults, `refs`, and `call_sites`.
-   - Writes the **10 core fact tables** (`modules`, `symbols`, `imports`, `reexports`, `inherits`, `decorators`, `parameters`, `refs`, `call_sites`, `dynamic_escapes`) in a single transaction, then `entrypoints.rs` populates derived `entrypoints`.
+2. **Pass 2 (`resolver.rs`) — Whole-workspace cross-file linking + lazy SQLite materialization (`store.rs`):**
+   - Links all active `RawModuleFacts` in memory into `ResolvedWorkspace` (cached in `workspace_cache` via `postcard` for instant 0-change warm loads), resolving transitive `__init__.py` re-exports (with cycle guards), local/module import bindings, inheritance hierarchies, decorators, parameter annotations/defaults, `refs`, and `call_sites`.
+   - Tier 1 rule presets (`engine.rs`) and entry-point packs (`entrypoints.rs`) evaluate directly in memory over `ResolvedWorkspace`; the **10 core fact tables** (`modules`, `symbols`, `imports`, `reexports`, `inherits`, `decorators`, `parameters`, `refs`, `call_sites`, `dynamic_escapes`) and `entrypoints` are materialized into SQLite lazily when Tier 2 `query:` rules or `pyward facts` execute.
 
 ## Non-Negotiable Invariants
 

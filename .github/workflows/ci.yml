@@ -9,6 +9,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   rust:
     name: Rust (fmt, clippy, test, prek)
@@ -34,18 +37,6 @@ jobs:
 
       - name: Install prek
         run: uv tool install prek
-
-      - name: Run cargo fmt
-        run: cargo fmt --all -- --check
-
-      - name: Run cargo clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Run cargo test
-        run: cargo test --workspace
-
-      - name: Run pyward example rules
-        run: cargo run --release --bin pyward -- test-rules examples/rules
 
       - name: Run prek quality gate
         run: prek run --all-files

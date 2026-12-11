@@ -10,7 +10,7 @@ use crate::diagnostics::Diagnostic;
 use crate::engine::evaluate_rules;
 use crate::error::PywardError;
 use crate::rules::RuleSpec;
-use crate::store::FactStore;
+use crate::store::{FactStore, IndexOptions};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Fingerprint {
@@ -131,7 +131,11 @@ pub fn filter_diff_diagnostics(
     });
 
     let mut base_store = FactStore::open(":memory:")?;
-    base_store.index(&snapshot_dir, base_source_roots.as_deref(), false)?;
+    base_store.index_with_options(
+        &snapshot_dir,
+        base_source_roots.as_deref(),
+        IndexOptions::in_memory(false),
+    )?;
     let base_diags = evaluate_rules(&mut base_store, &snapshot_dir, rules)?;
 
     let mut base_counts: BTreeMap<Fingerprint, usize> = BTreeMap::new();
