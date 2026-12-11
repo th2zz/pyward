@@ -7,7 +7,7 @@
 
 **Customizable cross-file guardrails for Python — turn code-review comments and architecture conventions into deterministic CI checks.**
 
-Built as a verification layer for both human PRs and AI coding agents, `pyward` lets teams encode repo-specific rules in YAML alongside BDD-style `pass`/`fail` behavioral fixtures (`pyward test-rules`), verify them deterministically across `__init__.py` re-exports and aliases, and enforce them in local agent loops, pre-commit, and CI (`pyward check --diff`)—with inline `# pyward: ignore[...]` bypasses disabled by default. On PyPI, **`pyward-rs`** is the package name and **`pyward`** is the CLI command it installs.
+Built as a verification layer for both human PRs and AI coding agents, `pyward` lets teams encode repo-specific rules in YAML alongside BDD-style `pass`/`fail` behavioral fixtures (`pyward test-rules`), verify them deterministically across files and imports, and enforce them in local agent loops, pre-commit, and CI (`pyward check --diff`)—with inline `# pyward: ignore[...]` bypasses disabled by default. On PyPI, **`pyward-rs`** is the package name and **`pyward`** is the CLI command it installs.
 
 ---
 
@@ -83,7 +83,7 @@ uvx --from pyward-rs==0.3.0 pyward test-rules
 uvx --from pyward-rs==0.3.0 pyward check .
 ```
 
-`test-rules` verifies your rule's behavioral fixtures first, and `check .` catches `fetch_json(...)` through the re-export and alias:
+`test-rules` verifies your rule's behavioral fixtures first, and `check .` catches `fetch_json(...)` even though `httpx` never appears in `app/orders.py`:
 
 ```text
 [PASS] httpx-require-timeout (pass: explicit_timeout_through_reexport_and_alias)

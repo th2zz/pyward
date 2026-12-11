@@ -2,14 +2,14 @@
 
 **Customizable cross-file guardrails for Python — turn code-review comments and architecture conventions into deterministic CI checks.**
 
-Write rules in YAML alongside BDD-style `pass`/`fail` behavioral fixtures (`pyward test-rules`), verify them deterministically across `__init__.py` re-exports, aliases, and module boundaries, and enforce them across local coding-agent loops, pre-commit, and CI (`pyward check --diff`)—with inline bypasses disabled by default. On PyPI, **`pyward-rs`** is the package name and **`pyward`** is the CLI command.
+Write rules in YAML alongside BDD-style `pass`/`fail` behavioral fixtures (`pyward test-rules`), verify them deterministically across files, imports, and module boundaries, and enforce them across local coding-agent loops, pre-commit, and CI (`pyward check --diff`)—with inline bypasses disabled by default. On PyPI, **`pyward-rs`** is the package name and **`pyward`** is the CLI command.
 
 [Try the example](quickstart.md){ .md-button .md-button--primary }
 [View on GitHub](https://github.com/th2zz/pyward){ .md-button }
 
 ---
 
-## One guardrail in action, through re-exports and aliases
+## One guardrail in action
 
 Prose conventions in `AGENTS.md` or review comments like *"Pass an explicit `timeout=` on HTTPX calls"* are easy for both humans and coding agents to overlook when calls pass through helper modules. Here, `app/orders.py` imports `fetch_json` from a package that re-exports `httpx.get`:
 
@@ -82,7 +82,7 @@ uvx --from pyward-rs==0.3.0 pyward test-rules
 uvx --from pyward-rs==0.3.0 pyward check .
 ```
 
-`pyward check .` resolves `fetch_json` -> `app.http:http_get` -> `httpx:get` and reports:
+`pyward check .` traces `fetch_json` -> `app.http:http_get` -> `httpx:get`—catching the missing `timeout=` even though `httpx` never appears in `app/orders.py`:
 
 ```text
 error[httpx-require-timeout] (confidence=high): Pass an explicit team timeout= on every httpx request. (missing required kwarg 'timeout=')
