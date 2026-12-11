@@ -5,6 +5,18 @@ All notable changes to `pyward` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-11
+
+### Added
+- **CLI `--exclude` & `[tool.pyward]` Configuration ([`discovery.rs`](crates/pyward-core/src/discovery.rs), [`main.rs`](crates/pyward-cli/src/main.rs), [`diffing.rs`](crates/pyward-core/src/diffing.rs)):** Added repeatable `--exclude <GLOB>` to `pyward check` and `pyward facts` (propagated into `--diff` base snapshots) and `[tool.pyward]` (`source_roots`, `exclude`) support in `pyproject.toml`.
+- **`[tool.uv.workspace]` & Nested Subproject Auto-Discovery ([`discovery.rs`](crates/pyward-core/src/discovery.rs)):** Automatically discovers source roots for `[tool.uv.workspace].members` and unique nested `pyproject.toml` directories (e.g., `backend/`), skips hidden dot-directories (`.agents/`, `.github/`, etc.), and emits an actionable `--source-root` hint on stderr when no internal imports resolve.
+- **Rule Scoping & Lazy-Import Controls ([`rules.rs`](crates/pyward-core/src/rules.rs), [`engine.rs`](crates/pyward-core/src/engine.rs)):** Added `in_modules` / `exclude_modules` diagnostic scoping to `dead_symbols` (preserving full cross-test reachability) and `ignore_lazy` to `require_contract`.
+- **8 Real-World Conformance & CLI E2E Regressions ([`conformance.rs`](crates/pyward-core/tests/conformance.rs), [`e2e_cli.rs`](crates/pyward-cli/tests/e2e_cli.rs)):** Added regression coverage extracted from real-world OSS evaluations (`parse_error_cache` warm preservation, `dead_symbols` scoping and wildcard-import confidence downgrade, `require_contract` `ignore_lazy` and disabled booleans, FastAPI `dependencies=[Depends(...)]`, nested discovery/`--exclude`, 3-mode anti-cheating suppression, and aliased/re-exported `--diff` checks).
+
+### Fixed
+- **Parse-Error Warm-Cache Poisoning ([`schema.rs`](crates/pyward-core/src/schema.rs), [`store.rs`](crates/pyward-core/src/store.rs)):** Added `parse_error_cache` (by `file_path`, `content_hash`, `module_id`, `is_package`) and `actual_workspace_fp` guarding so unchanged unparseable syntax fixtures (such as test fixtures) no longer defeat `workspace_cache` or force Schema v2 SQLite re-materialization on warm runs.
+- **Disabled Boolean Clauses in `require_contract` ([`engine.rs`](crates/pyward-core/src/engine.rs)):** Fixed `require_typed_params: false` and `require_return_annotation: false` so setting them to `false` disables the check instead of inverting it to reject typed functions.
+
 ## [0.2.3] - 2026-12-11
 
 ### Changed

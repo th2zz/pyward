@@ -908,7 +908,7 @@ dependencies = [
 
 [[package]]
 name = "pyward-cli"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "clap",
  "pyward-core",
@@ -919,7 +919,7 @@ dependencies = [
 
 [[package]]
 name = "pyward-core"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "postcard",
  "proptest",
