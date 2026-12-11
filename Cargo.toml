@@ -45,7 +45,7 @@ serde_yaml = "0.9"
 sha2 = "0.10"
 tar = { version = "0.4", default-features = false }
 thiserror = "2"
-toml = { version = "0.8", default-features = false, features = ["parse"] }
+toml = { version = "1.2", default-features = false, features = ["parse"] }
 clap = { version = "4", features = ["derive"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 proptest = "1"
