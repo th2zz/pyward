@@ -300,8 +300,20 @@ fn check_test_rules_facts_and_presets_edge_cases() {
     assert_eq!(bad_facts.status.code(), Some(2));
 
     // test-rules with no default .pyward/rules exits 2 cleanly instead of parsing repo CI/pre-commit YAML.
+    let empty_repo = TempDir::new().unwrap();
+    fs::create_dir_all(empty_repo.path().join(".github/workflows")).unwrap();
+    fs::write(
+        empty_repo.path().join(".pre-commit-config.yaml"),
+        "repos: []\n",
+    )
+    .unwrap();
+    fs::write(
+        empty_repo.path().join(".github/workflows/ci.yml"),
+        "name: CI\n",
+    )
+    .unwrap();
     let no_rules = Command::new(pyward_bin())
-        .current_dir(repo_root())
+        .current_dir(empty_repo.path())
         .arg("test-rules")
         .output()
         .unwrap();
