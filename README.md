@@ -2,136 +2,165 @@
 
 [![CI](https://github.com/th2zz/pyward/actions/workflows/ci.yml/badge.svg)](https://github.com/th2zz/pyward/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/pyward-rs.svg)](https://pypi.org/project/pyward-rs/)
+[![Docs](https://img.shields.io/badge/docs-th2zz.github.io%2Fpyward-blue)](https://th2zz.github.io/pyward/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/th2zz/pyward/blob/main/LICENSE)
 
-**Cross-file semantic, architectural, and call-contract guardrails for Python — built for humans and software-factory coding agents.**
+**Turn recurring Python code-review comments into CI checks.**
 
-`pyward` fills the remaining gap in modern Python static analysis: letting teams (and their coding agents) define, test, and deterministically enforce **cross-file architecture boundaries, library encapsulation, call-site contracts, and PR-diff dead code** in pre-commit and CI.
+`pyward` lets Python teams write a rule in YAML, verify it with built-in pass/fail fixtures, and block newly introduced violations in pull requests—even when calls pass through `__init__.py` re-exports and local aliases. On PyPI, **`pyward-rs`** is the package name and **`pyward`** is the CLI command it installs.
 
 ---
 
-## Installation & Quickstart
+## Catch a real review comment in two minutes
 
-Packaged as [`pyward-rs`](https://pypi.org/project/pyward-rs/) on PyPI (installing the `pyward` CLI binary) via [`maturin`](https://www.maturin.rs/) (`bindings = "bin"`, zero Python runtime dependencies, **Python 3.8+** prebuilt wheels across `manylinux` x86_64/aarch64, Alpine `musllinux_1_2` x86_64/aarch64, macOS arm64/x86_64, and Windows x64, or build from source with Cargo).
+Suppose your team keeps commenting *"Always pass an explicit `timeout=` on HTTPX calls"* on PRs. An author imports `fetch_json` from an internal helper module, unaware it re-exports `httpx.get`:
 
-### Try immediately with `uvx` (zero install)
+```python
+# examples/quickstart/app/http/__init__.py
+from httpx import get as http_get
+
+__all__ = ["http_get"]
+```
+
+```python
+# examples/quickstart/app/orders.py
+from app.http import http_get as fetch_json
+
+
+def load_order(order_id: str):
+    return fetch_json(f"https://api.example.com/orders/{order_id}")
+```
+
+Codify that review comment in `.pyward/rules/httpx_timeout.yaml` alongside inline pass/fail fixtures:
+
+```yaml
+# examples/quickstart/.pyward/rules/httpx_timeout.yaml
+rules:
+  - id: httpx-require-timeout
+    kind: call_contract
+    severity: error
+    targets: ["httpx:get", "httpx:post", "httpx:put", "httpx:delete", "httpx:request"]
+    require_kwargs: ["timeout"]
+    message: "Pass an explicit team timeout= on every httpx request."
+    suggest: "Add timeout=5.0 (or your service's shared HTTP_TIMEOUT) so slow upstreams cannot stall workers."
+    tests:
+      pass:
+        - name: explicit_timeout_through_reexport_and_alias
+          files:
+            app/__init__.py: ""
+            app/http/__init__.py: |
+              from httpx import get as http_get
+              __all__ = ["http_get"]
+            app/orders.py: |
+              from app.http import http_get as fetch_json
+
+              def load_order(order_id: str):
+                  return fetch_json(f"https://api.example.com/orders/{order_id}", timeout=5.0)
+      fail:
+        - name: missing_timeout_through_reexport_and_alias
+          files:
+            app/__init__.py: ""
+            app/http/__init__.py: |
+              from httpx import get as http_get
+              __all__ = ["http_get"]
+            app/orders.py: |
+              from app.http import http_get as fetch_json
+
+              def load_order(order_id: str):
+                  return fetch_json(f"https://api.example.com/orders/{order_id}")
+          expect:
+            - rule: httpx-require-timeout
+              file: app/orders.py
+              line: 4
+```
+
+Run the example from a fresh checkout using `uvx` (zero install; `pyward-rs` downloads a prebuilt binary wheel):
+
 ```bash
-uvx --from pyward-rs pyward presets
-uvx --from pyward-rs pyward facts /path/to/your/repo
-
-# Pin a specific version or force-refresh to the latest release:
+git clone --depth 1 https://github.com/th2zz/pyward.git
+cd pyward/examples/quickstart
+uvx --from pyward-rs==0.3.0 pyward test-rules
 uvx --from pyward-rs==0.3.0 pyward check .
-uvx --from pyward-rs@latest pyward check .
 ```
 
-### Install & upgrade with `uv` or `pip`
+`test-rules` verifies your rule fixtures first, and `check .` catches `fetch_json(...)` through the re-export and alias:
+
+```text
+[PASS] httpx-require-timeout (pass: explicit_timeout_through_reexport_and_alias)
+[PASS] httpx-require-timeout (fail: missing_timeout_through_reexport_and_alias)
+
+2/2 fixture(s) passed across 1 rule(s).
+```
+
+```text
+error[httpx-require-timeout] (confidence=high): Pass an explicit team timeout= on every httpx request. (missing required kwarg 'timeout=')
+  --> app/orders.py:5:12 (app.orders:load_order)
+  witness path:
+    1. [call] app.orders -> httpx (app/orders.py:5:12) | return fetch_json(f"https://api.example.com/orders/{order_id}")
+  help: Add timeout=5.0 (or your service's shared HTTP_TIMEOUT) so slow upstreams cannot stall workers.
+
+Found 1 violation(s).
+```
+
+Fix the call in `app/orders.py` and re-run `check .`:
+
+```python
+def load_order(order_id: str):
+    return fetch_json(f"https://api.example.com/orders/{order_id}", timeout=5.0)
+```
+
+```text
+pyward: 0 violations found.
+```
+
+---
+
+## Block new violations in pull requests
+
+Existing codebases rarely pass every new rule on day one. Run `pyward check . --diff origin/main` in CI to evaluate the current rules against both `origin/main` and `HEAD`, reporting **only violations newly introduced by the PR**:
+
 ```bash
-# Global CLI tool (installs the `pyward` command)
-uv tool install pyward-rs
-uv tool upgrade pyward-rs
-
-# Or as a project dev dependency (easy bumps via uv.lock)
-uv add --dev pyward-rs
-uv lock --upgrade-package pyward-rs
-
-# Or with pip
-pip install -U pyward-rs
+uvx --from pyward-rs==0.3.0 pyward check . --diff origin/main
 ```
 
-### Add to `.pre-commit-config.yaml`
-
-Use a fast local `uvx` hook (no Rust toolchain required; uses prebuilt PyPI wheels):
-```yaml
-repos:
-  - repo: local
-    hooks:
-      - id: pyward-check
-        name: pyward architectural & semantic check
-        entry: uvx --from pyward-rs pyward check .
-        language: system
-        pass_filenames: false
-        files: (\.pyi?$|(?:^|/)\.pyward/rules/.*\.ya?ml$)
-```
-
-Or pin the upstream hook repository:
-```yaml
-repos:
-  - repo: https://github.com/th2zz/pyward
-    rev: v0.3.0
-    hooks:
-      - id: pyward-check
-      - id: pyward-test-rules
-```
-
-### Add a GitHub Actions PR Gate (`--diff`)
-
-`pyward check . --diff <base_ref>` runs in **ratchet mode**: it evaluates the **current** rule files against both `<base_ref>` and `HEAD`, then reports only violations newly introduced in the PR. This lets teams adopt new rules gradually without failing on legacy violations; **when a PR edits rule YAML (`.pyward/rules/**`), run a full scan (`pyward check .`) instead of `--diff`** so existing violations of the newly added rule are not skipped:
-
-```yaml
-- name: Run pyward PR guardrails
-  run: |
-    if git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- '.pyward/rules/' | grep -q .; then
-      uvx --from pyward-rs pyward test-rules
-      uvx --from pyward-rs pyward check . --format sarif
-    else
-      uvx --from pyward-rs pyward check . --diff "origin/${{ github.base_ref }}" --format sarif
-    fi
-```
+When a PR modifies `.pyward/rules/`, run `pyward test-rules` and a full `pyward check .` scan instead of `--diff` so legacy code is checked against the updated policy. See the [CI and pre-commit guide](https://th2zz.github.io/pyward/ci-and-pre-commit/) for a complete GitHub Actions workflow (`fetch-depth: 0`, pinned `pyward-rs==0.3.0`, SARIF upload, and pre-commit hooks).
 
 ---
 
-## Where `pyward` Fits
+## Install
 
-`pyward` complements — rather than replaces — Ruff, `ty`/`pyright`, `ast-grep`, and `tach`:
+`pyward-rs` on PyPI installs the standalone `pyward` binary (Rust core, no Python runtime dependencies):
 
-| | Built-in rules | User-defined custom rules |
+```bash
+# Run on demand without modifying project dependencies
+uvx --from pyward-rs==0.3.0 pyward test-rules
+
+# Or install the `pyward` command globally / in a project
+uv tool install pyward-rs==0.3.0
+pip install pyward-rs==0.3.0
+```
+
+See [Quickstart](https://th2zz.github.io/pyward/quickstart/) for `uv add --dev`, platform wheel coverage, and `[tool.pyward]` discovery configuration in `pyproject.toml`.
+
+---
+
+## Where `pyward` fits
+
+`pyward` complements single-file linters, type checkers, and module-only boundary tools:
+
+| | Built-in checks | Custom cross-file rules |
 | :--- | :--- | :--- |
-| **Single-file / syntactic** | **Ruff** (style, bugs, single-file imports) | **ast-grep**, **Semgrep** (AST pattern matching) |
-| **Cross-file / semantic / architectural** | **ty / pyright** (types), **tach** (module allowlists), **skylos / unref** (dead code) | **`pyward`** (6 declarative YAML rule kinds + Tier 2 SQL over one shared fact graph) |
-
-### Why not just `ast-grep` or `import-linter`?
-
-- **`ast-grep`** sees syntax (`foo.bar()`), not resolved symbols across files, aliases (`from httpx import get as http_get`), `__init__.py` re-exports, class inheritance, or transitive import paths.
-- **`import-linter` / `tach`** check module import edges, not symbol-level library exemptions (`httpx:*Error`), `os.environ` / `BaseSettings` centralization, call-argument contracts (`timeout=`), or PR-diff dead code.
-- **CodeQL / Datalog engines** also model code relationally, but require heavy CI infrastructure and custom query languages (`QL`/Datalog); `pyward` pairs 6 lightweight YAML rule kinds with standard read-only SQLite SQL over a single 10-table fact graph so both engineers and coding agents can write and test rules in pre-commit (see [ADR 0001](https://github.com/th2zz/pyward/blob/main/docs/adr/0001-declarative-six-kind-rule-model-and-sql-escape-hatch.md)).
-- **Ruff** has no user-defined custom rule plugin API and runs per-file by design.
+| **Single-file / syntactic** | **Ruff** (style, bugs, single-file imports) | **ast-grep**, **Semgrep** (AST patterns) |
+| **Cross-file / semantic / architectural** | **ty / pyright** (types), **tach / import-linter** (module edges) | **`pyward`** (6 YAML rule kinds + read-only SQL over shared facts) |
 
 ---
 
-## Core Workflow
+## Documentation
 
-1. **Inspect supported rule kinds & boundaries:**
-   ```bash
-   pyward presets
-   ```
-2. **Author concise YAML rules** (`forbid_import_path`, `restrict_import`, `forbid_usage`, `call_contract`, `require_contract`, `dead_symbols`) + companion `*_test.yaml` fixtures.
-3. **Verify the rules themselves** in milliseconds:
-   ```bash
-   pyward test-rules examples/rules
-   ```
-4. **Gate PRs in pre-commit and CI** with `--diff` (catching only newly introduced violations), `--exclude` / `[tool.pyward]` configuration, structured JSON/SARIF witness paths, and opt-in-only inline suppression control:
-   ```bash
-   pyward check . --diff origin/main --exclude "tests/**" --format json
-   ```
-
-### Discovery & `pyproject.toml` Configuration (`[tool.pyward]`)
-
-By default, `pyward` respects `.gitignore`, skips dot-directories (`.git/`, `.venv/`, `.agents/`, etc.) and build caches, and auto-detects `src/` layouts, `[tool.uv.workspace]` members, and unique nested `pyproject.toml` packages (emitting an actionable `--source-root` hint if no internal imports resolve). You can also configure discovery persistently in `pyproject.toml`:
-
-```toml
-[tool.pyward]
-source_roots = ["backend"]
-exclude = ["tests/**", "examples/**", "*_pb2.py"]
-```
-
----
-
-## Project Status (`v0.3.0`)
-
-**Stage 2 (Rust Core & CLI) Complete:** The core analyzer and CLI are rewritten in Rust (`crates/pyward-core`, `crates/pyward-cli`) using Astral's `ruff_python_parser` (`0.17.6`), `rayon` parallel extraction, and bundled SQLite (`rusqlite`) while preserving 100% Schema v2, 6 Tier 1 YAML rule kinds, Tier 2 SQL `query:`, 5 framework entry-point packs (`fastapi`, `pytest`, `pydantic`, `cli-main`, `pyproject-scripts`), `--diff` PR gating, and JSON/SARIF compatibility (`3.5x–5.7x` faster on cold `facts`, `check --rebuild`, and `test-rules` benchmarks vs. Stage 1). Stage 1 Python source is retired and `crates/` is now the sole source of truth, packaged via `maturin` (`manylinux`, Alpine `musllinux_1_2`, macOS `arm64`/`x86_64`, and Windows `x64`).
-
-- See [ROADMAP.md](https://github.com/th2zz/pyward/blob/main/ROADMAP.md) for the 3-stage plan (Stage 1 complete/retired, Stage 2 Rust complete, Stage 3 OSS).
-- See [docs/adr/](https://github.com/th2zz/pyward/tree/main/docs/adr) and [docs/plans/stage2-rust-core.md](https://github.com/th2zz/pyward/blob/main/docs/plans/stage2-rust-core.md) for settled Architecture Decision Records and the Stage 2 Rust architecture blueprint.
-- See [docs/rule-capabilities.md](https://github.com/th2zz/pyward/blob/main/docs/rule-capabilities.md) for the full 6-kind YAML reference and capability boundaries.
-- See [docs/design-facts-and-rules.md](https://github.com/th2zz/pyward/blob/main/docs/design-facts-and-rules.md) for the SQLite fact schema and structured diagnostic JSON schema.
-- See [examples/rules/web_architecture.yaml](https://github.com/th2zz/pyward/blob/main/examples/rules/web_architecture.yaml) and [examples/rules/agent_guardrails.yaml](https://github.com/th2zz/pyward/blob/main/examples/rules/agent_guardrails.yaml) for real-world rule suites.
+- **Documentation site:** [th2zz.github.io/pyward](https://th2zz.github.io/pyward/)
+  - [Quickstart](https://th2zz.github.io/pyward/quickstart/) — runnable example, install options, and `pyproject.toml` layout discovery
+  - [Rules and examples](https://th2zz.github.io/pyward/rule-capabilities/) — all 6 YAML rule kinds, inline suppressions, `*_test.yaml`, and Tier 2 SQL `query:`
+  - [CI and pre-commit](https://th2zz.github.io/pyward/ci-and-pre-commit/) — gradual adoption with `--diff`, GitHub Actions workflow, and pre-commit config
+  - [CLI reference](https://th2zz.github.io/pyward/cli-reference/) — `check`, `test-rules`, `presets`, `facts`, flags, and exit codes
+  - [How it works](https://th2zz.github.io/pyward/how-it-works/) — architecture diagram, shared fact tables, tested limits, and benchmarks
+- **Repository references:** [Fact Schema & Diagnostic JSON Spec](https://github.com/th2zz/pyward/blob/main/docs/design-facts-and-rules.md) · [Roadmap](https://github.com/th2zz/pyward/blob/main/ROADMAP.md) · [Changelog](https://github.com/th2zz/pyward/blob/main/CHANGELOG.md) · [Packaging metadata](https://github.com/th2zz/pyward/blob/main/pyproject.toml)

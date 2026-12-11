@@ -1,0 +1,37 @@
+rules:
+  - id: httpx-require-timeout
+    kind: call_contract
+    severity: error
+    targets: ["httpx:get", "httpx:post", "httpx:put", "httpx:delete", "httpx:request"]
+    require_kwargs: ["timeout"]
+    message: "Pass an explicit team timeout= on every httpx request."
+    suggest: "Add timeout=5.0 (or your service's shared HTTP_TIMEOUT) so slow upstreams cannot stall workers."
+    tests:
+      pass:
+        - name: explicit_timeout_through_reexport_and_alias
+          files:
+            app/__init__.py: ""
+            app/http/__init__.py: |
+              from httpx import get as http_get
+              __all__ = ["http_get"]
+            app/orders.py: |
+              from app.http import http_get as fetch_json
+
+              def load_order(order_id: str):
+                  return fetch_json(f"https://api.example.com/orders/{order_id}", timeout=5.0)
+      fail:
+        - name: missing_timeout_through_reexport_and_alias
+          files:
+            app/__init__.py: ""
+            app/http/__init__.py: |
+              from httpx import get as http_get
+              __all__ = ["http_get"]
+            app/orders.py: |
+              from app.http import http_get as fetch_json
+
+              def load_order(order_id: str):
+                  return fetch_json(f"https://api.example.com/orders/{order_id}")
+          expect:
+            - rule: httpx-require-timeout
+              file: app/orders.py
+              line: 4

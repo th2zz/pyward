@@ -1,0 +1,62 @@
+site_name: pyward
+site_description: Turn recurring Python code-review comments into CI checks.
+site_url: https://th2zz.github.io/pyward/
+repo_name: th2zz/pyward
+repo_url: https://github.com/th2zz/pyward
+edit_uri: edit/main/docs/
+
+exclude_docs: |
+  adr/
+  plans/
+  design-facts-and-rules.md
+
+theme:
+  name: material
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.instant
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.action.edit
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - pymdownx.details
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+  - tables
+  - toc:
+      permalink: true
+
+nav:
+  - Home: index.md
+  - Quickstart: quickstart.md
+  - Rules and examples: rule-capabilities.md
+  - CI and pre-commit: ci-and-pre-commit.md
+  - CLI reference: cli-reference.md
+  - How it works: how-it-works.md

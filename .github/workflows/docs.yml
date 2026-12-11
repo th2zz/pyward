@@ -1,0 +1,88 @@
+name: Docs
+
+on:
+  pull_request:
+    paths:
+      - "docs/**"
+      - "mkdocs.yml"
+      - ".github/workflows/docs.yml"
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "mkdocs.yml"
+      - ".github/workflows/docs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & verify MkDocs site
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Build MkDocs Material site (strict)
+        run: uvx --with mkdocs-material mkdocs build --strict
+
+      - name: Verify generated pages and search index
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+
+          site = Path("site")
+          required_pages = [
+              "index.html",
+              "quickstart/index.html",
+              "rule-capabilities/index.html",
+              "ci-and-pre-commit/index.html",
+              "cli-reference/index.html",
+              "how-it-works/index.html",
+              "search/search_index.json",
+          ]
+          for rel in required_pages:
+              path = site / rel
+              if not path.is_file() or path.stat().st_size == 0:
+                  raise SystemExit(f"Missing or empty built artifact: {path}")
+
+          search_index = json.loads((site / "search/search_index.json").read_text(encoding="utf-8"))
+          if not search_index.get("docs"):
+              raise SystemExit("search_index.json contains no indexed documents")
+
+          print(f"Verified {len(required_pages)} outputs and {len(search_index['docs'])} search entries.")
+          PY
+
+      - name: Upload GitHub Pages artifact
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
