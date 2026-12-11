@@ -5,6 +5,13 @@ All notable changes to `pyward` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-11
+
+### Changed
+- **In-Memory Tier 1 Evaluation & Lazy SQLite Materialization (`crates/pyward-core`):** Refactored all 6 Tier 1 rule evaluators ([`engine.rs`](crates/pyward-core/src/engine.rs)) and all 5 framework entry-point packs ([`entrypoints.rs`](crates/pyward-core/src/entrypoints.rs)) to execute directly in memory over `ResolvedWorkspace` (`ResolvedModule`, `EntrypointMap`). `pyward check`, `pyward test-rules`, and `--diff` now index via `IndexOptions::in_memory`, deferring SQLite Schema v2 materialization (with cache-safe pragmas, RAII `ForeignKeysDisabledGuard`, and temporary bulk-insert index drop/recreate) until Tier 2 `query:` rules or `pyward facts` execute.
+- **Parallel File Scanning & Binary `postcard` Cache ([`store.rs`](crates/pyward-core/src/store.rs), [`schema.rs`](crates/pyward-core/src/schema.rs)):** Switched Pass 1 `file_cache` (`raw_blob BLOB`) and Pass 2 `workspace_cache` (`postcard_v1`, auto-migrating legacy `raw_json` caches while preserving `SCHEMA_VERSION = 2`) to binary `postcard` encoding with `rayon`-parallel file reads, SHA-256 hashing, and cache (de)serialization—skipping `file_cache` deserialization on 0-change warm runs.
+- **Toolchain Build Speed & Artifact Size ([`Cargo.toml`](Cargo.toml), [`.github/workflows/`](.github/workflows/)):** Added `[profile.dev]` (`debug = "line-tables-only"`, dependency `debug = 0`) and `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"`), trimmed unused default features from `postcard`, `tar`, and `toml` (12 fewer transitive crates in `Cargo.lock`), set `CARGO_INCREMENTAL=0` in CI/Release workflows, removed redundant `--release` builds in CI/Release verify jobs, and enabled `Swatinem/rust-cache@v2` for macOS/Windows wheel builds.
+
 ## [0.2.2] - 2026-12-10
 
 ### Added

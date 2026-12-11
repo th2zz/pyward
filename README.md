@@ -20,7 +20,7 @@ uvx --from pyward-rs pyward presets
 uvx --from pyward-rs pyward facts /path/to/your/repo
 
 # Pin a specific version or force-refresh to the latest release:
-uvx --from pyward-rs==0.2.2 pyward check .
+uvx --from pyward-rs==0.2.3 pyward check .
 uvx --from pyward-rs@latest pyward check .
 ```
 
@@ -57,7 +57,7 @@ Or pin the upstream hook repository:
 ```yaml
 repos:
   - repo: https://github.com/th2zz/pyward
-    rev: v0.2.2
+    rev: v0.2.3
     hooks:
       - id: pyward-check
       - id: pyward-test-rules
@@ -116,7 +116,7 @@ repos:
 
 ---
 
-## Project Status (`v0.2.2`)
+## Project Status (`v0.2.3`)
 
 **Stage 2 (Rust Core & CLI) Complete:** The core analyzer and CLI are rewritten in Rust (`crates/pyward-core`, `crates/pyward-cli`) using Astral's `ruff_python_parser` (`0.17.6`), `rayon` parallel extraction, and bundled SQLite (`rusqlite`) while preserving 100% Schema v2, 6 Tier 1 YAML rule kinds, Tier 2 SQL `query:`, 5 framework entry-point packs (`fastapi`, `pytest`, `pydantic`, `cli-main`, `pyproject-scripts`), `--diff` PR gating, and JSON/SARIF compatibility (`3.5x–5.7x` faster on cold `facts`, `check --rebuild`, and `test-rules` benchmarks vs. Stage 1). Stage 1 Python source is retired and `crates/` is now the sole source of truth, packaged via `maturin` (`manylinux`, Alpine `musllinux_1_2`, macOS `arm64`/`x86_64`, and Windows `x64`).
 

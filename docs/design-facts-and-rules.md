@@ -468,7 +468,7 @@ When invoked with `--format json`, `pyward` emits a deterministic, agent-consuma
 {
   "schema_version": "1.0",
   "tool": "pyward",
-  "tool_version": "0.2.2",
+  "tool_version": "0.2.3",
   "diff_base": "origin/main",
   "diagnostics": [
     {
