@@ -893,8 +893,8 @@ dependencies = [
  "ruff_python_ast",
  "ruff_python_codegen",
  "ruff_python_parser",
- "ruff_source_file",
- "ruff_text_size",
+ "ruff_source_file 0.0.24",
+ "ruff_text_size 0.0.23",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1047,8 +1047,8 @@ dependencies = [
  "is-macro",
  "memchr",
  "ruff_python_trivia",
- "ruff_source_file",
- "ruff_text_size",
+ "ruff_source_file 0.0.23",
+ "ruff_text_size 0.0.23",
  "rustc-hash",
  "thin-vec",
  "thiserror",
@@ -1062,8 +1062,8 @@ dependencies = [
  "ruff_python_ast",
  "ruff_python_literal",
  "ruff_python_parser",
- "ruff_source_file",
- "ruff_text_size",
+ "ruff_source_file 0.0.23",
+ "ruff_text_size 0.0.23",
 ]
 
 [[package]]
@@ -1091,7 +1091,7 @@ dependencies = [
  "memchr",
  "ruff_python_ast",
  "ruff_python_trivia",
- "ruff_text_size",
+ "ruff_text_size 0.0.23",
  "ruff_unicode_names2",
  "rustc-hash",
  "static_assertions",
@@ -1108,8 +1108,8 @@ dependencies = [
  "bstr",
  "itertools",
  "memchr",
- "ruff_source_file",
- "ruff_text_size",
+ "ruff_source_file 0.0.23",
+ "ruff_text_size 0.0.23",
  "rustc-hash",
  "unicode-ident",
  "unicode-normalization",
@@ -1121,7 +1121,16 @@ version = "0.0.23"
 source = "git+https://github.com/astral-sh/ruff.git?tag=0.17.6#a7ba68b4919e56b6af949a42b2da38fe4eec67a9"
 dependencies = [
  "memchr",
- "ruff_text_size",
+ "ruff_text_size 0.0.23",
+]
+
+[[package]]
+name = "ruff_source_file"
+version = "0.0.24"
+source = "git+https://github.com/astral-sh/ruff.git?tag=0.17.7#68ee7e86ace3143d849d0b76b1e62da668a8dc91"
+dependencies = [
+ "memchr",
+ "ruff_text_size 0.0.24",
 ]
 
 [[package]]
@@ -1131,6 +1140,11 @@ source = "git+https://github.com/astral-sh/ruff.git?tag=0.17.6#a7ba68b4919e56b6a
 dependencies = [
  "get-size2",
 ]
+
+[[package]]
+name = "ruff_text_size"
+version = "0.0.24"
+source = "git+https://github.com/astral-sh/ruff.git?tag=0.17.7#68ee7e86ace3143d849d0b76b1e62da668a8dc91"
 
 [[package]]
 name = "ruff_unicode_names2"
