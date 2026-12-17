@@ -147,6 +147,7 @@ rules:
     include_kinds: ["function", "async_function", "class", "method"]
     ignore_dunder: true
     ignore_public_all_exports: true
+    ignore_nested_functions: true
     downgrade_on_dynamic_escapes: true
     min_confidence: high
     tests:

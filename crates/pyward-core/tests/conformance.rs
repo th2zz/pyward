@@ -1128,3 +1128,263 @@ rules:
         Some("app.routes:unauthenticated")
     );
 }
+
+#[test]
+fn dead_symbols_ignore_nested_functions_default_and_opt_out() {
+    let dir = TempDir::new().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("pkg/__init__.py", ""),
+            (
+                "pkg/mod.py",
+                r"
+from functools import partial
+
+class Apps:
+    def lazy_model_operation(self, func, *args):
+        def apply_next_model(model):
+            return model
+        return partial(apply_next_model, args)
+
+    def orphaned_method(self):
+        return 1
+
+def _json_bytes(obj):
+    def unique_object(x):
+        def deeper():
+            return x
+        return deeper
+    return unique_object(obj)
+
+async def async_outer():
+    async def inner_async():
+        return 42
+    return await inner_async()
+
+def orphaned_top():
+    return 0
+",
+            ),
+            (
+                "pkg/main.py",
+                r#"
+from pkg.mod import Apps, _json_bytes, async_outer
+
+if __name__ == "__main__":
+    apps = Apps()
+    Apps.lazy_model_operation(apps, lambda x: x)
+    _json_bytes({})
+    async_outer()
+"#,
+            ),
+            (
+                "rules_default.yaml",
+                r"
+rules:
+  - id: dead-default
+    kind: dead_symbols
+    entrypoint_packs: ['cli-main']
+    message: Unused symbol.
+",
+            ),
+            (
+                "rules_opt_in_explicit.yaml",
+                r"
+rules:
+  - id: dead-explicit-true
+    kind: dead_symbols
+    entrypoint_packs: ['cli-main']
+    ignore_nested_functions: true
+    message: Unused symbol.
+",
+            ),
+            (
+                "rules_opt_out.yaml",
+                r"
+rules:
+  - id: dead-explicit-false
+    kind: dead_symbols
+    entrypoint_packs: ['cli-main']
+    ignore_nested_functions: false
+    message: Unused symbol.
+",
+            ),
+            (
+                "rules_invalid.yaml",
+                r"
+rules:
+  - id: dead-invalid
+    kind: dead_symbols
+    ignore_nested_functions: 'yes'
+    message: Unused symbol.
+",
+            ),
+        ],
+    );
+
+    assert!(load_rules(&dir.path().join("rules_invalid.yaml"), false).is_err());
+
+    let default_rules = load_rules(&dir.path().join("rules_default.yaml"), false).unwrap();
+    let true_rules = load_rules(&dir.path().join("rules_opt_in_explicit.yaml"), false).unwrap();
+    let false_rules = load_rules(&dir.path().join("rules_opt_out.yaml"), false).unwrap();
+
+    let mut store = FactStore::open(":memory:").unwrap();
+    store
+        .index_with_options(dir.path(), None, IndexOptions::in_memory(false))
+        .unwrap();
+
+    for rules in [&default_rules, &true_rules] {
+        let diags = evaluate_rules(&mut store, dir.path(), rules).unwrap();
+        let syms: Vec<&str> = diags
+            .iter()
+            .filter_map(|d| d.primary_location.symbol.as_deref())
+            .collect();
+        assert_eq!(
+            syms,
+            vec!["pkg.mod:Apps.orphaned_method", "pkg.mod:orphaned_top"],
+            "nested closures should be ignored when ignore_nested_functions is enabled: {syms:?}"
+        );
+    }
+
+    let opt_out_diags = evaluate_rules(&mut store, dir.path(), &false_rules).unwrap();
+    let opt_out_syms: Vec<&str> = opt_out_diags
+        .iter()
+        .filter_map(|d| d.primary_location.symbol.as_deref())
+        .collect();
+    assert!(opt_out_syms.contains(&"pkg.mod:Apps.lazy_model_operation.apply_next_model"));
+    assert!(opt_out_syms.contains(&"pkg.mod:_json_bytes.unique_object"));
+    assert!(opt_out_syms.contains(&"pkg.mod:_json_bytes.unique_object.deeper"));
+    assert!(opt_out_syms.contains(&"pkg.mod:async_outer.inner_async"));
+    assert!(opt_out_syms.contains(&"pkg.mod:Apps.orphaned_method"));
+    assert!(opt_out_syms.contains(&"pkg.mod:orphaned_top"));
+}
+
+#[test]
+fn forbid_import_path_exclude_through_skips_hubs_keeps_direct_and_other_paths() {
+    let dir = TempDir::new().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("dlt/__init__.py", "from dlt.pipeline import run_pipeline\n"),
+            (
+                "dlt/pipeline/__init__.py",
+                "from dlt.pipeline.runner import run_pipeline\n",
+            ),
+            (
+                "dlt/pipeline/runner.py",
+                "def run_pipeline():\n    return 1\n",
+            ),
+            ("dlt/facade/__init__.py", ""),
+            (
+                "dlt/facade/hub.py",
+                "from dlt.pipeline.runner import run_pipeline\n",
+            ),
+            ("dlt/helpers/__init__.py", ""),
+            (
+                "dlt/helpers/bridge.py",
+                "from dlt.pipeline.runner import run_pipeline\n",
+            ),
+            ("dlt/common/__init__.py", ""),
+            ("dlt/common/destination/__init__.py", ""),
+            ("dlt/common/destination/reference.py", "import dlt\n"),
+            ("dlt/common/hub_bypass.py", "from dlt.facade import hub\n"),
+            (
+                "dlt/common/direct_bad.py",
+                "from dlt.pipeline.runner import run_pipeline\n",
+            ),
+            (
+                "dlt/common/transitive_bad.py",
+                "from dlt.helpers.bridge import run_pipeline\n",
+            ),
+            (
+                "rules_no_exclude.yaml",
+                r"
+rules:
+  - id: common-no-pipeline
+    kind: forbid_import_path
+    from: ['dlt.common.**']
+    to: ['dlt.pipeline.**']
+    message: common must not depend on pipeline.
+",
+            ),
+            (
+                "rules_exclude_through.yaml",
+                r"
+rules:
+  - id: common-no-pipeline
+    kind: forbid_import_path
+    from: ['dlt.common.**']
+    to: ['dlt.pipeline.**']
+    exclude_through: ['dlt', 'dlt.facade.**']
+    message: common must not depend on pipeline.
+",
+            ),
+            (
+                "rules_direct_from_hub.yaml",
+                r"
+rules:
+  - id: hub-direct-audit
+    kind: forbid_import_path
+    from: 'dlt'
+    to: 'dlt.pipeline.**'
+    exclude_through: 'dlt'
+    message: direct imports from hub still audited.
+",
+            ),
+            (
+                "rules_invalid.yaml",
+                r"
+rules:
+  - id: bad-exclude-through
+    kind: forbid_import_path
+    from: ['dlt.common.**']
+    to: ['dlt.pipeline.**']
+    exclude_through: 123
+    message: invalid
+",
+            ),
+        ],
+    );
+
+    assert!(load_rules(&dir.path().join("rules_invalid.yaml"), false).is_err());
+
+    let no_ex_rules = load_rules(&dir.path().join("rules_no_exclude.yaml"), false).unwrap();
+    let ex_rules = load_rules(&dir.path().join("rules_exclude_through.yaml"), false).unwrap();
+    let hub_direct_rules =
+        load_rules(&dir.path().join("rules_direct_from_hub.yaml"), false).unwrap();
+
+    let mut store = FactStore::open(":memory:").unwrap();
+    store
+        .index_with_options(dir.path(), None, IndexOptions::in_memory(false))
+        .unwrap();
+
+    let baseline_diags = evaluate_rules(&mut store, dir.path(), &no_ex_rules).unwrap();
+    let baseline_files: Vec<&str> = baseline_diags
+        .iter()
+        .map(|d| d.primary_location.file.as_str())
+        .collect();
+    assert!(baseline_files.contains(&"dlt/common/destination/reference.py"));
+    assert!(baseline_files.contains(&"dlt/common/hub_bypass.py"));
+    assert!(baseline_files.contains(&"dlt/common/direct_bad.py"));
+    assert!(baseline_files.contains(&"dlt/common/transitive_bad.py"));
+
+    let filtered_diags = evaluate_rules(&mut store, dir.path(), &ex_rules).unwrap();
+    let filtered_files: Vec<&str> = filtered_diags
+        .iter()
+        .map(|d| d.primary_location.file.as_str())
+        .collect();
+    assert_eq!(
+        filtered_files,
+        vec!["dlt/common/direct_bad.py", "dlt/common/transitive_bad.py",],
+        "expected only direct_bad and transitive_bad after excluding hubs: {filtered_diags:?}"
+    );
+
+    let hub_diags = evaluate_rules(&mut store, dir.path(), &hub_direct_rules).unwrap();
+    assert_eq!(
+        hub_diags.len(),
+        1,
+        "direct import from excluded hub should still be audited: {hub_diags:?}"
+    );
+    assert_eq!(hub_diags[0].primary_location.file, "dlt/__init__.py");
+}

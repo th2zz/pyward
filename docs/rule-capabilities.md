@@ -54,7 +54,7 @@ Every rule specifies `kind:` (or `preset:`) and accepts flat top-level keys or a
 Forbids direct or transitive import paths from `from` (`from_modules`) to `to` (`to_modules`).
 
 - **Required:** `from` (or `from_modules`), `to` (or `to_modules`)
-- **Optional:** `ignore_type_checking` (bool, default `true`), `ignore_lazy` (bool, default `false`), `suggest` (str)
+- **Optional:** `exclude_through` (module glob or list excluded from transitive BFS traversal while keeping direct imports audited), `ignore_type_checking` (bool, default `true`), `ignore_lazy` (bool, default `false`), `suggest` (str)
 
 ### 2. `restrict_import`
 Restricts imports of internal or third-party targets to specific allowed layers (`allow_in`), with optional symbol-level exemptions (`allow_symbols`).
@@ -110,6 +110,7 @@ Finds symbols unreachable from declared entry points and downgrades confidence w
   - `include_kinds` (default `["function", "async_function", "class", "method"]`)
   - `ignore_dunder` (bool, default `true`)
   - `ignore_public_all_exports` (bool, default `true`)
+  - `ignore_nested_functions` (bool, default `true`; excludes nested `function`/`async_function` closures defined inside another `function`, `async_function`, or `method`)
   - `downgrade_on_dynamic_escapes` (bool, default `true`)
   - `min_confidence` (`high` | `medium` | `low`, default `high`)
   - `suggest` (str)
