@@ -74,7 +74,7 @@
   - [`#10`](https://github.com/th2zz/pyward/issues/10) Propagate FastAPI `include_router(..., dependencies=...)` router-mount dependencies for `require_contract`.
   - [`#11`](https://github.com/th2zz/pyward/issues/11) Add built-in entrypoint packs for Django, `unittest.TestCase`, CLI frameworks (Click/Typer/Cleo), and custom decorator packs.
   - [`#12`](https://github.com/th2zz/pyward/issues/12) Add `ignore_nested_functions` (`dead_symbols`) and `exclude_through` (`forbid_import_path`).
-  - [`#13`](https://github.com/th2zz/pyward/issues/13) Optional type-annotated receiver method matching for `call_contract` and `forbid_usage`.
+  - [`#13`](https://github.com/th2zz/pyward/issues/13) Optional type-annotated receiver method matching for `call_contract` and `forbid_usage` *(implemented)*.
 - Official GitHub Action with PR diff gating (`--diff`) and SARIF upload for GitHub Code Scanning.
 - Curated starter rule packs (layered architecture, clean FastAPI/Django boundaries, forbidden legacy migrations, PR dead-code gate).
 - Coding-agent skill and prompt templates for turning plain-English team conventions into reviewed `pyward` rules and `test-rules` fixtures.

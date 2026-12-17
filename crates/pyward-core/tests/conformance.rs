@@ -1128,3 +1128,118 @@ rules:
         Some("app.routes:unauthenticated")
     );
 }
+
+#[test]
+fn typed_receiver_matching_powers_call_contract_and_forbid_usage() {
+    let dir = TempDir::new().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("app/__init__.py", ""),
+            (
+                "app/clients.py",
+                "import httpx\n\nclass TeamClient:\n    def get(self, url: str, timeout: float | None = None):\n        return url\n    def used_method(self):\n        return 1\n    def dead_method(self):\n        return 2\n\nshared_client = httpx.Client()\n",
+            ),
+            (
+                "app/service.py",
+                r#"
+from typing import TYPE_CHECKING
+import httpx
+from app.clients import TeamClient, shared_client
+
+if TYPE_CHECKING:
+    from httpx import AsyncClient
+
+def fetch_param_bad(client: httpx.Client, url: str):
+    return client.get(url)
+
+def fetch_param_ok(client: httpx.Client, url: str):
+    return client.get(url, timeout=5.0)
+
+def fetch_ctor_bad(url: str):
+    c = httpx.Client()
+    return c.get(url)
+
+def fetch_with_bad(url: str):
+    with httpx.Client() as c:
+        return c.get(url)
+
+async def fetch_type_checking_bad(client: "AsyncClient", url: str):
+    return await client.get(url)
+
+def fetch_shared_bad(url: str):
+    return shared_client.post(url)
+
+def fetch_untyped_ignored(client, url: str):
+    return client.get(url)
+
+def use_internal_client(tc: TeamClient, url: str):
+    fn = tc.get
+    tc.used_method()
+    return fn(url)
+"#,
+            ),
+            (
+                "rules.yaml",
+                r#"
+rules:
+  - id: httpx-client-timeout
+    kind: call_contract
+    targets: ["httpx:Client.get", "httpx:Client.post", "httpx:AsyncClient.get"]
+    require_kwargs: ["timeout"]
+    message: Client call missing timeout=.
+  - id: no-team-client-get
+    kind: forbid_usage
+    targets: ["app.clients:TeamClient.get"]
+    kinds: [call, attribute]
+    message: TeamClient.get is deprecated.
+  - id: dead-methods
+    kind: dead_symbols
+    in_modules: ["app.clients"]
+    include_kinds: [method]
+    entrypoints:
+      symbols: ["app.service:use_internal_client"]
+    message: Dead method.
+"#,
+            ),
+        ],
+    );
+
+    let rules = load_rules(&dir.path().join("rules.yaml"), false).unwrap();
+    let mut store = FactStore::open(":memory:").unwrap();
+    store
+        .index_with_options(dir.path(), None, IndexOptions::in_memory(false))
+        .unwrap();
+    let diags = evaluate_rules(&mut store, dir.path(), &rules).unwrap();
+
+    let timeout_syms: Vec<&str> = diags
+        .iter()
+        .filter(|d| d.rule_id == "httpx-client-timeout")
+        .filter_map(|d| d.primary_location.symbol.as_deref())
+        .collect();
+    assert_eq!(
+        timeout_syms,
+        vec![
+            "app.service:fetch_param_bad",
+            "app.service:fetch_ctor_bad",
+            "app.service:fetch_with_bad",
+            "app.service:fetch_type_checking_bad",
+            "app.service:fetch_shared_bad",
+        ],
+        "diags: {diags:?}"
+    );
+
+    let forbid_diags: Vec<_> = diags
+        .iter()
+        .filter(|d| d.rule_id == "no-team-client-get")
+        .collect();
+    assert_eq!(forbid_diags.len(), 1, "forbid_diags: {forbid_diags:?}");
+    assert_eq!(forbid_diags[0].witness_path[0].kind, "attribute");
+
+    let dead_syms: Vec<&str> = diags
+        .iter()
+        .filter(|d| d.rule_id == "dead-methods")
+        .filter_map(|d| d.primary_location.symbol.as_deref())
+        .collect();
+    assert_eq!(dead_syms, vec!["app.clients:TeamClient.dead_method"]);
+}

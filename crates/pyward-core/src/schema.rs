@@ -6,7 +6,7 @@ use crate::error::PywardError;
 pub const SCHEMA_VERSION: u32 = 2;
 
 /// Binary cache encoding version stored in `meta.cache_format`.
-pub const CACHE_FORMAT_VERSION: &str = "postcard_v1";
+pub const CACHE_FORMAT_VERSION: &str = "postcard_v2";
 
 /// The 10 core fact tables plus derived `entrypoints`.
 pub const ALL_FACT_TABLES: [&str; 11] = [

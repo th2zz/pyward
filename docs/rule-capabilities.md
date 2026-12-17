@@ -63,14 +63,14 @@ Restricts imports of internal or third-party targets to specific allowed layers 
 - **Optional:** `allow_symbols` (symbol/submodule globs, e.g. `httpx:*Error`), `mode` (`direct` | `transitive`, default `direct`), `ignore_type_checking` (bool, default `true`), `ignore_lazy` (bool, default `false`), `suggest` (str)
 
 ### 3. `forbid_usage` *(generalizes `forbid_call`)*
-Forbids usages of canonical symbols across `call`, `attribute`, `load`, and `inherits` (catching `os.getenv(...)`, `os.environ[...]`, `class X(BaseSettings)`, aliases, and `__init__.py` re-exports).
+Forbids usages of canonical symbols across `call`, `attribute`, `load`, and `inherits` (catching `os.getenv(...)`, `os.environ[...]`, `class X(BaseSettings)`, aliases, `__init__.py` re-exports, and typed/constructor-bound receiver calls/attributes such as `client: httpx.Client` -> `httpx:Client.get`).
 
 - **Required:** `targets` (or `target_symbols`)
 - **Optional:** `allow_in` (`allow_in_modules`), `forbid_in` (`forbid_in_modules`), `kinds` (subset of `["call", "attribute", "load", "inherits"]`, default all four), `suggest` (str)
 - *(Note: `forbid_call` remains supported as a call-only alias of `forbid_usage`.)*
 
 ### 4. `call_contract`
-Enforces argument, keyword, async, and loop constraints at resolved call sites (alias- and re-export-aware).
+Enforces argument, keyword, async, and loop constraints at resolved call sites (alias-, re-export-, and typed-receiver-aware, e.g., matching `httpx:Client.get` on `client: httpx.Client` or `client = httpx.Client()`).
 
 - **Required:** `targets` (or `target_symbols`) + at least one constraint:
   - `require_kwargs` / `forbid_kwargs` (kwarg name or list)
