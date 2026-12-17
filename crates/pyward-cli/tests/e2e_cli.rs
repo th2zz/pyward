@@ -49,6 +49,14 @@ fn version_help_and_presets_work() {
     let parsed: Value = serde_json::from_slice(&presets.stdout).unwrap();
     assert!(parsed["presets"]["call_contract"].is_object());
     assert!(parsed["presets"]["require_contract"].is_object());
+    let fip_opt = parsed["presets"]["forbid_import_path"]["optional"]
+        .as_array()
+        .unwrap();
+    assert!(fip_opt.iter().any(|v| v == "exclude_through"));
+    let ds_opt = parsed["presets"]["dead_symbols"]["optional"]
+        .as_array()
+        .unwrap();
+    assert!(ds_opt.iter().any(|v| v == "ignore_nested_functions"));
     assert!(parsed["tier2_escape_hatch"].is_string());
 }
 

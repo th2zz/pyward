@@ -220,7 +220,9 @@ fn eval_forbid_import_path(
                         }
                         continue;
                     }
-                    if visited.insert(to_mod) {
+                    if visited.insert(to_mod)
+                        && !match_any(to_mod, &cfg.exclude_through, match_module)
+                    {
                         queue.push_back((to_mod, new_path));
                     }
                 }
@@ -1428,6 +1430,21 @@ fn eval_dead_symbols_in_memory<'a>(
             && sym.name.starts_with("__")
             && sym.name.ends_with("__")
             && sym.name.len() > 4
+        {
+            continue;
+        }
+        if cfg.ignore_nested_functions
+            && matches!(sym.kind.as_str(), "function" | "async_function")
+            && sym
+                .parent_symbol_id
+                .as_deref()
+                .and_then(|pid| idx.symbol_by_id.get(pid))
+                .is_some_and(|parent| {
+                    matches!(
+                        parent.kind.as_str(),
+                        "function" | "async_function" | "method"
+                    )
+                })
         {
             continue;
         }

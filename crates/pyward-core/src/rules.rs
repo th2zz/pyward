@@ -84,6 +84,7 @@ pub struct RuleTests {
 pub struct ForbidImportPathConfig {
     pub from_modules: Vec<String>,
     pub to_modules: Vec<String>,
+    pub exclude_through: Vec<String>,
     pub ignore_type_checking: bool,
     pub ignore_lazy: bool,
 }
@@ -156,6 +157,7 @@ pub struct DeadSymbolsConfig {
     pub include_kinds: Vec<String>,
     pub ignore_dunder: bool,
     pub ignore_public_all_exports: bool,
+    pub ignore_nested_functions: bool,
     pub downgrade_on_dynamic_escapes: bool,
     pub min_confidence: String,
 }
@@ -194,7 +196,7 @@ pub fn preset_capabilities_json() -> JsonValue {
         "forbid_import_path": {
             "summary": "Forbid direct or transitive module import paths and report witness hops.",
             "required": ["from (or from_modules)", "to (or to_modules)"],
-            "optional": ["ignore_type_checking", "ignore_lazy", "suggest"],
+            "optional": ["exclude_through", "ignore_type_checking", "ignore_lazy", "suggest"],
         },
         "restrict_import": {
             "summary": "Restrict imports of internal or third-party libraries to allowed modules, with optional symbol exemptions.",
@@ -254,6 +256,7 @@ pub fn preset_capabilities_json() -> JsonValue {
                 "include_kinds",
                 "ignore_dunder",
                 "ignore_public_all_exports",
+                "ignore_nested_functions",
                 "downgrade_on_dynamic_escapes",
                 "min_confidence",
                 "suggest",
@@ -292,6 +295,7 @@ fn allowed_keys_for_preset(preset: &str) -> Option<&'static [&'static str]> {
             "from_modules",
             "to",
             "to_modules",
+            "exclude_through",
             "ignore_type_checking",
             "ignore_lazy",
             "suggest",
@@ -360,6 +364,7 @@ fn allowed_keys_for_preset(preset: &str) -> Option<&'static [&'static str]> {
             "include_kinds",
             "ignore_dunder",
             "ignore_public_all_exports",
+            "ignore_nested_functions",
             "downgrade_on_dynamic_escapes",
             "min_confidence",
             "suggest",
@@ -858,6 +863,10 @@ fn normalize_preset_config(
                 .ok_or_else(|| PywardError::RuleValidation("missing from".to_owned()))?;
             let raw_to = pick_alias(cfg, "to", "to_modules", rule_id, true, preset)?
                 .ok_or_else(|| PywardError::RuleValidation("missing to".to_owned()))?;
+            let exclude_through = match cfg.get("exclude_through") {
+                Some(v) => as_str_list(v, "exclude_through", rule_id)?,
+                None => Vec::new(),
+            };
             let ignore_type_checking = match cfg.get("ignore_type_checking") {
                 Some(v) => as_bool(v, "ignore_type_checking", rule_id)?,
                 None => true,
@@ -869,6 +878,7 @@ fn normalize_preset_config(
             Ok(PresetConfig::ForbidImportPath(ForbidImportPathConfig {
                 from_modules: as_str_list(raw_from, "from", rule_id)?,
                 to_modules: as_str_list(raw_to, "to", rule_id)?,
+                exclude_through,
                 ignore_type_checking,
                 ignore_lazy,
             }))
@@ -1206,6 +1216,10 @@ fn normalize_preset_config(
                 },
                 ignore_public_all_exports: match cfg.get("ignore_public_all_exports") {
                     Some(v) => as_bool(v, "ignore_public_all_exports", rule_id)?,
+                    None => true,
+                },
+                ignore_nested_functions: match cfg.get("ignore_nested_functions") {
+                    Some(v) => as_bool(v, "ignore_nested_functions", rule_id)?,
                     None => true,
                 },
                 downgrade_on_dynamic_escapes: match cfg.get("downgrade_on_dynamic_escapes") {
