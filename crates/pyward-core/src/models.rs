@@ -125,6 +125,28 @@ pub struct RawDynamicEscape {
     pub col: usize,
 }
 
+/// Classification of a Pass 1 variable binding for optional receiver resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum VarBindingKind {
+    /// Explicit type annotation on a local/module/class variable (`x: T` or `x: T = ...`).
+    Annotation,
+    /// Direct constructor call assignment (`x = Client(...)`).
+    Constructor,
+    /// Context-manager constructor binding (`with Client(...) as x:`).
+    WithConstructor,
+    /// Non-constructor or dynamic reassignment that invalidates inferred constructor types.
+    Unknown,
+}
+
+/// Pass 1 extracted variable type or constructor binding within a scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawVarBinding {
+    pub scope_symbol_id: String,
+    pub name: String,
+    pub kind: VarBindingKind,
+    pub expr: Option<String>,
+}
+
 /// Complete Pass 1 extracted facts for a single Python module.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawModuleFacts {
@@ -154,6 +176,8 @@ pub struct RawModuleFacts {
     pub call_sites: Vec<RawCallSite>,
     #[serde(default)]
     pub dynamic_escapes: Vec<RawDynamicEscape>,
+    #[serde(default)]
+    pub var_bindings: Vec<RawVarBinding>,
 }
 
 /// Pass 2 resolved import edge.

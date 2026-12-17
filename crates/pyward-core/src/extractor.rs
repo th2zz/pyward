@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 use crate::error::PywardError;
 use crate::models::{
     RawCallSite, RawDecorator, RawDynamicEscape, RawImport, RawInherit, RawModuleFacts,
-    RawParameter, RawRef, RawSymbol,
+    RawParameter, RawRef, RawSymbol, RawVarBinding, VarBindingKind,
 };
 
 /// Sorted Python 3.12 `dir(builtins)` identifiers ignored for `refs` noise reduction.
@@ -241,20 +241,17 @@ fn unparse_expr(expr: &Expr) -> String {
                 format!("({inner})")
             }
         }
-        Expr::BinOp(binop) if matches!(binop.op, Operator::BitOr) => {
+        Expr::BinOp(binop)
+            if matches!(binop.op, Operator::BitOr)
+                && (matches!(binop.left.as_ref(), Expr::Subscript(_))
+                    || matches!(binop.right.as_ref(), Expr::Subscript(_))) =>
+        {
             // Preserve nested Subscript normalization (e.g. `tuple[int, str] | None`).
-            if matches!(binop.left.as_ref(), Expr::Subscript(_))
-                || matches!(binop.right.as_ref(), Expr::Subscript(_))
-            {
-                format!(
-                    "{} | {}",
-                    unparse_expr(&binop.left),
-                    unparse_expr(&binop.right)
-                )
-            } else {
-                let indent = Indentation::default();
-                Generator::new(&indent, LineEnding::Lf).expr(expr)
-            }
+            format!(
+                "{} | {}",
+                unparse_expr(&binop.left),
+                unparse_expr(&binop.right)
+            )
         }
         _ => {
             let indent = Indentation::default();
@@ -453,19 +450,22 @@ fn summarize_decorator_args(call: &ExprCall) -> String {
     .to_string()
 }
 
+pub(crate) fn primary_annotation_from_str(raw: &str) -> Option<String> {
+    if let Ok(parsed) = parse_expression(raw) {
+        unwrap_primary_annotation_expr(parsed.expr())
+    } else {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    }
+}
+
 fn unwrap_primary_annotation_expr(expr: &Expr) -> Option<String> {
     if let Expr::StringLiteral(s) = expr {
-        let raw = s.value.to_str();
-        return if let Ok(parsed) = parse_expression(raw) {
-            unwrap_primary_annotation_expr(parsed.expr())
-        } else {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_owned())
-            }
-        };
+        return primary_annotation_from_str(s.value.to_str());
     }
 
     if let Expr::Subscript(sub) = expr {
@@ -743,6 +743,8 @@ struct LocalCollector<'a> {
     root_range: ruff_text_size::TextRange,
     locals: BTreeSet<String>,
     excluded: BTreeSet<String>,
+    globals: BTreeSet<String>,
+    nonlocals: BTreeSet<String>,
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
@@ -763,11 +765,13 @@ impl<'a> Visitor<'a> for LocalCollector<'a> {
             }
             Stmt::Global(g) => {
                 for name in &g.names {
+                    self.globals.insert(name.to_string());
                     self.excluded.insert(name.to_string());
                 }
             }
             Stmt::Nonlocal(n) => {
                 for name in &n.names {
+                    self.nonlocals.insert(name.to_string());
                     self.excluded.insert(name.to_string());
                 }
             }
@@ -854,7 +858,13 @@ impl<'a> Visitor<'a> for LocalCollector<'a> {
     }
 }
 
-fn collect_local_bindings(fn_def: &ast::StmtFunctionDef) -> BTreeSet<String> {
+struct CollectedLocals {
+    locals: BTreeSet<String>,
+    globals: BTreeSet<String>,
+    nonlocals: BTreeSet<String>,
+}
+
+fn collect_local_bindings(fn_def: &ast::StmtFunctionDef) -> CollectedLocals {
     let mut locals = BTreeSet::new();
     for p in &fn_def.parameters.posonlyargs {
         locals.insert(p.parameter.name.to_string());
@@ -876,16 +886,22 @@ fn collect_local_bindings(fn_def: &ast::StmtFunctionDef) -> BTreeSet<String> {
         root_range: fn_def.range,
         locals,
         excluded: BTreeSet::new(),
+        globals: BTreeSet::new(),
+        nonlocals: BTreeSet::new(),
         _marker: std::marker::PhantomData,
     };
     for stmt in &fn_def.body {
         collector.visit_stmt(stmt);
     }
-    collector
-        .locals
-        .difference(&collector.excluded)
-        .cloned()
-        .collect()
+    CollectedLocals {
+        locals: collector
+            .locals
+            .difference(&collector.excluded)
+            .cloned()
+            .collect(),
+        globals: collector.globals,
+        nonlocals: collector.nonlocals,
+    }
 }
 
 struct ScopeFrame {
@@ -893,6 +909,8 @@ struct ScopeFrame {
     qual_prefix: String,
     kind: &'static str,
     local_vars: BTreeSet<String>,
+    global_vars: BTreeSet<String>,
+    nonlocal_vars: BTreeSet<String>,
     is_method: bool,
     is_async: bool,
     loop_depth: usize,
@@ -942,6 +960,8 @@ impl<'a> FactVisitor<'a> {
                 qual_prefix: String::new(),
                 kind: "module",
                 local_vars: BTreeSet::new(),
+                global_vars: BTreeSet::new(),
+                nonlocal_vars: BTreeSet::new(),
                 is_method: false,
                 is_async: false,
                 loop_depth: 0,
@@ -1136,6 +1156,115 @@ impl<'a> FactVisitor<'a> {
             }
         }
         false
+    }
+
+    fn enclosing_class_symbol_id(&self) -> Option<String> {
+        self.scope_stack
+            .iter()
+            .rev()
+            .find(|f| f.kind == "class")
+            .map(|f| f.symbol_id.clone())
+    }
+
+    fn target_binding_scope(&self, name: &str) -> Option<String> {
+        let cur = self.current_scope();
+        if matches!(cur.kind, "module" | "class") || cur.local_vars.contains(name) {
+            return Some(cur.symbol_id.clone());
+        }
+        if cur.global_vars.contains(name) {
+            return Some(self.module_id.to_owned());
+        }
+        if cur.nonlocal_vars.contains(name) {
+            for frame in self.scope_stack.iter().rev().skip(1) {
+                if matches!(frame.kind, "function" | "async_function" | "method")
+                    && frame.local_vars.contains(name)
+                {
+                    return Some(frame.symbol_id.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn emit_var_binding(
+        &mut self,
+        scope_symbol_id: String,
+        name: String,
+        kind: VarBindingKind,
+        expr: Option<String>,
+    ) {
+        self.facts.var_bindings.push(RawVarBinding {
+            scope_symbol_id,
+            name,
+            kind,
+            expr,
+        });
+    }
+
+    fn constructor_call_expr(&self, value: &Expr) -> Option<String> {
+        let Expr::Call(call) = value else {
+            return None;
+        };
+        let dotted = dotted_name(&call.func)?;
+        let root = dotted.split('.').next().unwrap_or("");
+        if self.is_local_var(root) {
+            return None;
+        }
+        Some(dotted)
+    }
+
+    fn record_target_binding(&mut self, target: &Expr, ctor_expr: Option<&str>) {
+        match target {
+            Expr::Name(name_node) => {
+                let name = name_node.id.as_str();
+                if let Some(scope_id) = self.target_binding_scope(name) {
+                    if scope_id == self.current_scope().symbol_id
+                        && let Some(ctor) = ctor_expr
+                    {
+                        self.emit_var_binding(
+                            scope_id,
+                            name.to_owned(),
+                            VarBindingKind::Constructor,
+                            Some(ctor.to_owned()),
+                        );
+                    } else {
+                        self.emit_var_binding(
+                            scope_id,
+                            name.to_owned(),
+                            VarBindingKind::Unknown,
+                            None,
+                        );
+                    }
+                }
+            }
+            Expr::Attribute(attr)
+                if matches!(attr.value.as_ref(), Expr::Name(n) if n.id.as_str() == "self")
+                    && self.scope_stack.iter().rev().any(|f| f.is_method) =>
+            {
+                if let Some(cls_id) = self.enclosing_class_symbol_id() {
+                    let attr_name = attr.attr.to_string();
+                    if let Some(ctor) = ctor_expr {
+                        self.emit_var_binding(
+                            cls_id,
+                            attr_name,
+                            VarBindingKind::Constructor,
+                            Some(ctor.to_owned()),
+                        );
+                    } else {
+                        self.emit_var_binding(cls_id, attr_name, VarBindingKind::Unknown, None);
+                    }
+                }
+            }
+            _ => {
+                let mut names = BTreeSet::new();
+                collect_target_names(target, &mut names);
+                for name in names {
+                    if let Some(scope_id) = self.target_binding_scope(&name) {
+                        self.emit_var_binding(scope_id, name, VarBindingKind::Unknown, None);
+                    }
+                }
+            }
+        }
     }
 
     fn is_type_checking_expr(&self, test: &Expr) -> (bool, bool) {
@@ -1529,6 +1658,8 @@ impl<'a> FactVisitor<'a> {
             qual_prefix: qual,
             kind: "class",
             local_vars: BTreeSet::new(),
+            global_vars: BTreeSet::new(),
+            nonlocal_vars: BTreeSet::new(),
             is_method: false,
             is_async: false,
             loop_depth: 0,
@@ -1593,11 +1724,14 @@ impl<'a> FactVisitor<'a> {
             return_annotation_expr: ret_ann_expr,
         });
 
+        let collected = collect_local_bindings(fn_def);
         self.scope_stack.push(ScopeFrame {
             symbol_id: sym_id.clone(),
             qual_prefix: qual,
             kind,
-            local_vars: BTreeSet::new(),
+            local_vars: collected.locals,
+            global_vars: collected.globals,
+            nonlocal_vars: collected.nonlocals,
             is_method,
             is_async,
             loop_depth: 0,
@@ -1606,7 +1740,6 @@ impl<'a> FactVisitor<'a> {
         self.record_parameters(&sym_id, &fn_def.parameters);
         self.visit_annotation_expr(fn_def.returns.as_deref());
 
-        self.current_scope_mut().local_vars = collect_local_bindings(fn_def);
         for stmt in &fn_def.body {
             self.visit_stmt(stmt);
         }
@@ -1658,6 +1791,7 @@ impl<'a> Visitor<'a> for FactVisitor<'a> {
                 }
             }
             Stmt::For(stmt_for) => {
+                self.record_target_binding(&stmt_for.target, None);
                 self.visit_expr(&stmt_for.target);
                 self.visit_expr(&stmt_for.iter);
                 self.current_scope_mut().loop_depth += 1;
@@ -1668,6 +1802,35 @@ impl<'a> Visitor<'a> for FactVisitor<'a> {
                     self.visit_stmt(s);
                 }
                 self.current_scope_mut().loop_depth -= 1;
+            }
+            Stmt::With(stmt_with) => {
+                for item in &stmt_with.items {
+                    if let Some(opt_vars) = &item.optional_vars {
+                        if let Expr::Name(name_node) = opt_vars.as_ref()
+                            && let Some(ctor) = self.constructor_call_expr(&item.context_expr)
+                            && let Some(scope_id) = self.target_binding_scope(name_node.id.as_str())
+                        {
+                            if scope_id == self.current_scope().symbol_id {
+                                self.emit_var_binding(
+                                    scope_id,
+                                    name_node.id.to_string(),
+                                    VarBindingKind::WithConstructor,
+                                    Some(ctor),
+                                );
+                            } else {
+                                self.emit_var_binding(
+                                    scope_id,
+                                    name_node.id.to_string(),
+                                    VarBindingKind::Unknown,
+                                    None,
+                                );
+                            }
+                        } else {
+                            self.record_target_binding(opt_vars, None);
+                        }
+                    }
+                }
+                walk_stmt(self, stmt);
             }
             Stmt::While(stmt_while) => {
                 self.current_scope_mut().loop_depth += 1;
@@ -1821,12 +1984,20 @@ impl<'a> Visitor<'a> for FactVisitor<'a> {
                         }
                     }
                 }
+                let ctor_expr = self.constructor_call_expr(&assign.value);
+                for target in &assign.targets {
+                    self.record_target_binding(target, ctor_expr.as_deref());
+                }
                 self.visit_expr(&assign.value);
                 for target in &assign.targets {
                     if !matches!(target, Expr::Name(_)) {
                         self.visit_expr(target);
                     }
                 }
+            }
+            Stmt::AugAssign(aug_assign) => {
+                self.record_target_binding(&aug_assign.target, None);
+                walk_stmt(self, stmt);
             }
             Stmt::AnnAssign(ann_assign) => {
                 if self.is_top_level_scope()
@@ -1860,6 +2031,53 @@ impl<'a> Visitor<'a> for FactVisitor<'a> {
                             return_annotation_expr: None,
                         });
                     }
+                }
+                let primary_ann = unwrap_primary_annotation_expr(&ann_assign.annotation);
+                match ann_assign.target.as_ref() {
+                    Expr::Name(name_node) => {
+                        if let Some(scope_id) = self.target_binding_scope(name_node.id.as_str()) {
+                            if scope_id == self.current_scope().symbol_id
+                                && let Some(ann) = primary_ann
+                            {
+                                self.emit_var_binding(
+                                    scope_id,
+                                    name_node.id.to_string(),
+                                    VarBindingKind::Annotation,
+                                    Some(ann),
+                                );
+                            } else {
+                                self.emit_var_binding(
+                                    scope_id,
+                                    name_node.id.to_string(),
+                                    VarBindingKind::Unknown,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    Expr::Attribute(attr)
+                        if matches!(attr.value.as_ref(), Expr::Name(n) if n.id.as_str() == "self")
+                            && self.scope_stack.iter().rev().any(|f| f.is_method) =>
+                    {
+                        if let Some(cls_id) = self.enclosing_class_symbol_id() {
+                            if let Some(ann) = primary_ann {
+                                self.emit_var_binding(
+                                    cls_id,
+                                    attr.attr.to_string(),
+                                    VarBindingKind::Annotation,
+                                    Some(ann),
+                                );
+                            } else {
+                                self.emit_var_binding(
+                                    cls_id,
+                                    attr.attr.to_string(),
+                                    VarBindingKind::Unknown,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    other => self.record_target_binding(other, None),
                 }
                 self.visit_annotation_expr(Some(&ann_assign.annotation));
                 if let Some(val) = &ann_assign.value {
@@ -1991,8 +2209,28 @@ impl<'a> Visitor<'a> for FactVisitor<'a> {
                     self.visit_comprehension(comp_gen);
                 }
             }
+            Expr::Named(named) => {
+                let ctor_expr = self.constructor_call_expr(&named.value);
+                self.record_target_binding(&named.target, ctor_expr.as_deref());
+                walk_expr(self, expr);
+            }
             _ => walk_expr(self, expr),
         }
+    }
+
+    fn visit_except_handler(&mut self, except_handler: &'a ExceptHandler) {
+        let ExceptHandler::ExceptHandler(h) = except_handler;
+        if let Some(name) = &h.name
+            && let Some(scope_id) = self.target_binding_scope(name.as_str())
+        {
+            self.emit_var_binding(scope_id, name.to_string(), VarBindingKind::Unknown, None);
+        }
+        walk_except_handler(self, except_handler);
+    }
+
+    fn visit_comprehension(&mut self, comprehension: &'a Comprehension) {
+        self.record_target_binding(&comprehension.target, None);
+        walk_comprehension(self, comprehension);
     }
 }
 
@@ -2033,6 +2271,7 @@ pub fn extract_file_facts(
         refs: Vec::new(),
         call_sites: Vec::new(),
         dynamic_escapes: Vec::new(),
+        var_bindings: Vec::new(),
     };
 
     let mod_name = module_id.rsplit('.').next().unwrap_or(module_id);
