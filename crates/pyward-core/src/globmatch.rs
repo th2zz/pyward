@@ -160,6 +160,31 @@ where
     patterns.iter().any(|pat| matcher(value, pat))
 }
 
+/// Return `true` if a decorator matches any glob or symbol pattern in `patterns`.
+pub fn decorator_matches(
+    decorator_expr: &str,
+    root_name: &str,
+    attr_name: Option<&str>,
+    resolved_symbol_id: Option<&str>,
+    patterns: &[String],
+) -> bool {
+    let head = decorator_expr.split('(').next().unwrap_or("").trim();
+    let short_attr = attr_name.map_or_else(|| root_name.to_owned(), |a| format!("{root_name}.{a}"));
+    let candidates = [decorator_expr, head, short_attr.as_str()];
+
+    for pat in patterns {
+        if let Some(res_id) = resolved_symbol_id
+            && match_symbol(res_id, pat)
+        {
+            return true;
+        }
+        if candidates.iter().any(|c| fnmatch_case(c, pat)) {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,

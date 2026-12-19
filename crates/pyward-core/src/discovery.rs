@@ -34,12 +34,22 @@ pub struct DiscoveredModule {
     pub is_package: bool,
 }
 
+/// Custom named entry-point pack declared under `[tool.pyward.entrypoint_packs]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CustomEntrypointPack {
+    pub modules: Vec<String>,
+    pub symbols: Vec<String>,
+    pub decorators: Vec<String>,
+    pub inherits_from: Vec<String>,
+}
+
 /// Project-level discovery configuration read from `pyproject.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectConfig {
     pub source_roots: Vec<PathBuf>,
     pub exclude: Vec<String>,
     pub uv_workspace_members: Vec<PathBuf>,
+    pub entrypoint_packs: BTreeMap<String, CustomEntrypointPack>,
 }
 
 fn read_toml_string_list(val: Option<&toml::Value>) -> Vec<String> {
@@ -55,6 +65,124 @@ fn read_toml_string_list(val: Option<&toml::Value>) -> Vec<String> {
             .map(ToOwned::to_owned)
             .collect()
     })
+}
+
+fn read_toml_string_list_strict(
+    val: &toml::Value,
+    context: &str,
+) -> Result<Vec<String>, PywardError> {
+    if let Some(s) = val.as_str() {
+        return Ok(vec![s.to_owned()]);
+    }
+    if let Some(arr) = val.as_array() {
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(s) = item.as_str() else {
+                return Err(PywardError::RuleValidation(format!(
+                    "{context} must be a string or list of strings."
+                )));
+            };
+            out.push(s.to_owned());
+        }
+        return Ok(out);
+    }
+    Err(PywardError::RuleValidation(format!(
+        "{context} must be a string or list of strings."
+    )))
+}
+
+fn parse_custom_entrypoint_packs(
+    pyward_tbl: &toml::Table,
+) -> Result<BTreeMap<String, CustomEntrypointPack>, PywardError> {
+    const ALLOWED_KEYS: [&str; 4] = ["decorators", "modules", "symbols", "inherits_from"];
+
+    let Some(ep_val) = pyward_tbl.get("entrypoint_packs") else {
+        return Ok(BTreeMap::new());
+    };
+    let Some(ep_tbl) = ep_val.as_table() else {
+        return Err(PywardError::RuleValidation(
+            "[tool.pyward.entrypoint_packs] in pyproject.toml must be a table.".to_owned(),
+        ));
+    };
+
+    let mut packs = BTreeMap::new();
+    for (pack_name, raw_pack) in ep_tbl {
+        let ctx = format!("[tool.pyward.entrypoint_packs.{pack_name}]");
+        if raw_pack.is_str() || raw_pack.is_array() {
+            let decorators = read_toml_string_list_strict(raw_pack, &ctx)?;
+            packs.insert(
+                pack_name.clone(),
+                CustomEntrypointPack {
+                    decorators,
+                    ..CustomEntrypointPack::default()
+                },
+            );
+            continue;
+        }
+        let Some(pack_tbl) = raw_pack.as_table() else {
+            return Err(PywardError::RuleValidation(format!(
+                "{ctx} must be a decorator list or a table with optional keys {ALLOWED_KEYS:?}."
+            )));
+        };
+        let unknown: Vec<&str> = pack_tbl
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !ALLOWED_KEYS.contains(k))
+            .collect();
+        if !unknown.is_empty() {
+            return Err(PywardError::RuleValidation(format!(
+                "{ctx}: unknown keys {unknown:?}. Allowed keys: {ALLOWED_KEYS:?}."
+            )));
+        }
+        let decorators = match pack_tbl.get("decorators") {
+            Some(v) => read_toml_string_list_strict(v, &format!("{ctx}.decorators"))?,
+            None => Vec::new(),
+        };
+        let modules = match pack_tbl.get("modules") {
+            Some(v) => read_toml_string_list_strict(v, &format!("{ctx}.modules"))?,
+            None => Vec::new(),
+        };
+        let symbols = match pack_tbl.get("symbols") {
+            Some(v) => read_toml_string_list_strict(v, &format!("{ctx}.symbols"))?,
+            None => Vec::new(),
+        };
+        let inherits_from = match pack_tbl.get("inherits_from") {
+            Some(v) => read_toml_string_list_strict(v, &format!("{ctx}.inherits_from"))?,
+            None => Vec::new(),
+        };
+        packs.insert(
+            pack_name.clone(),
+            CustomEntrypointPack {
+                modules,
+                symbols,
+                decorators,
+                inherits_from,
+            },
+        );
+    }
+    Ok(packs)
+}
+
+/// Load custom `[tool.pyward.entrypoint_packs]` definitions from `root/pyproject.toml`.
+pub fn load_custom_entrypoint_packs(
+    root: &Path,
+) -> Result<BTreeMap<String, CustomEntrypointPack>, PywardError> {
+    let pyproject = root.join("pyproject.toml");
+    let Ok(text) = fs::read_to_string(pyproject) else {
+        return Ok(BTreeMap::new());
+    };
+    let Ok(doc) = text.parse::<toml::Table>() else {
+        return Ok(BTreeMap::new());
+    };
+    let Some(pyward_tbl) = doc
+        .get("tool")
+        .and_then(toml::Value::as_table)
+        .and_then(|tool| tool.get("pyward"))
+        .and_then(toml::Value::as_table)
+    else {
+        return Ok(BTreeMap::new());
+    };
+    parse_custom_entrypoint_packs(pyward_tbl)
 }
 
 /// Load optional `[tool.pyward]` and `[tool.uv.workspace]` settings from `root/pyproject.toml`.
@@ -91,6 +219,9 @@ pub fn load_project_config(root: &Path) -> ProjectConfig {
         }),
         exclude: pyward_tbl.map_or_default(|tbl| read_toml_string_list(tbl.get("exclude"))),
         uv_workspace_members: uv_members,
+        entrypoint_packs: pyward_tbl
+            .and_then(|tbl| parse_custom_entrypoint_packs(tbl).ok())
+            .unwrap_or_default(),
     }
 }
 
@@ -619,5 +750,45 @@ mod tests {
         assert_eq!(modules.len(), 1);
         assert_eq!(modules[0].module_id, "my_pkg.mod_a");
         assert_eq!(modules[0].file_path, "custom_root/my_pkg/mod_a.py");
+    }
+
+    #[test]
+    fn parses_custom_entrypoint_packs_shorthand_and_tables() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("pyproject.toml"),
+            r#"
+[tool.pyward.entrypoint_packs]
+ai-tools = ["tool", "function_tool"]
+single-dec = "dlt.source"
+
+[tool.pyward.entrypoint_packs.dlt]
+decorators = ["dlt.resource", "dlt.transformer"]
+modules = ["pipelines.**"]
+symbols = ["pipelines.main:run"]
+inherits_from = ["dlt:BaseSource"]
+"#,
+        )
+        .unwrap();
+
+        let packs = super::load_custom_entrypoint_packs(root).unwrap();
+        assert_eq!(packs.len(), 3);
+        assert_eq!(packs["ai-tools"].decorators, vec!["tool", "function_tool"]);
+        assert_eq!(packs["single-dec"].decorators, vec!["dlt.source"]);
+        assert_eq!(
+            packs["dlt"].decorators,
+            vec!["dlt.resource", "dlt.transformer"]
+        );
+        assert_eq!(packs["dlt"].modules, vec!["pipelines.**"]);
+        assert_eq!(packs["dlt"].symbols, vec!["pipelines.main:run"]);
+        assert_eq!(packs["dlt"].inherits_from, vec!["dlt:BaseSource"]);
+
+        fs::write(
+            root.join("pyproject.toml"),
+            "[tool.pyward.entrypoint_packs.bad]\nunknown_key = [\"x\"]\n",
+        )
+        .unwrap();
+        assert!(super::load_custom_entrypoint_packs(root).is_err());
     }
 }

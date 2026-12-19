@@ -777,3 +777,91 @@ def sneaky(uid: str):
     assert!(rule_ids.contains(&"no-fstring-sql"), "got: {rule_ids:?}");
     assert!(rule_ids.contains(&"no-env-in-service"), "got: {rule_ids:?}");
 }
+
+#[test]
+fn django_unittest_and_custom_entrypoint_packs_e2e() {
+    let presets = Command::new(pyward_bin())
+        .args(["presets", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(presets.status.code(), Some(0));
+    let preset_json: Value = serde_json::from_slice(&presets.stdout).unwrap();
+    let packs: Vec<&str> = preset_json["presets"]["dead_symbols"]["builtin_packs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(packs.contains(&"django"), "got: {packs:?}");
+    assert!(packs.contains(&"unittest"), "got: {packs:?}");
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("pyproject.toml"),
+        "[tool.pyward.entrypoint_packs]\nai-tools = [\"tool\"]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("app")).unwrap();
+    fs::write(root.join("app/__init__.py"), "").unwrap();
+    fs::write(
+        root.join("app/models.py"),
+        "from django.db import models\nclass Item(models.Model):\n    pass\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/tools.py"),
+        "@tool\ndef run_tool():\n    return 1\n\ndef dead_helper():\n    return 2\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/test_item.py"),
+        "import unittest\nclass ItemTests(unittest.TestCase):\n    def test_ok(self):\n        pass\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join(".pyward/rules")).unwrap();
+    fs::write(
+        root.join(".pyward/rules/dead.yaml"),
+        "id: dead-check\nkind: dead_symbols\nentrypoint_packs: [django, unittest, ai-tools]\nmessage: Unused.\n",
+    )
+    .unwrap();
+
+    let check_out = Command::new(pyward_bin())
+        .arg("check")
+        .arg(root)
+        .args(["--db", ":memory:", "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(check_out.status.code(), Some(1));
+    let check_json: Value = serde_json::from_slice(&check_out.stdout).unwrap();
+    let diags = check_json["diagnostics"].as_array().unwrap();
+    assert_eq!(diags.len(), 1, "expected 1 dead symbol: {diags:?}");
+    assert_eq!(
+        diags[0]["primary_location"]["symbol"].as_str(),
+        Some("app.tools:dead_helper")
+    );
+
+    let facts_out = Command::new(pyward_bin())
+        .arg("facts")
+        .arg(root)
+        .args([
+            "--db",
+            ":memory:",
+            "--sql",
+            "SELECT DISTINCT pack FROM entrypoints ORDER BY pack",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(facts_out.status.code(), Some(0));
+    let facts_json: Value = serde_json::from_slice(&facts_out.stdout).unwrap();
+    let sql_packs: Vec<&str> = facts_json["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["pack"].as_str())
+        .collect();
+    assert!(sql_packs.contains(&"django"), "got: {sql_packs:?}");
+    assert!(sql_packs.contains(&"unittest"), "got: {sql_packs:?}");
+    assert!(sql_packs.contains(&"ai-tools"), "got: {sql_packs:?}");
+}

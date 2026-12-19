@@ -199,7 +199,7 @@ Framework and project entry-point packs populate a derived table (or materialize
 CREATE TABLE entrypoints (
     symbol_id TEXT NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
     reason    TEXT NOT NULL, -- e.g. 'FastAPI route @router.post', 'pyproject [project.scripts]'
-    pack      TEXT NOT NULL, -- e.g. 'fastapi', 'pytest', 'pydantic', 'cli-main', 'pyproject-scripts'
+    pack      TEXT NOT NULL, -- e.g. 'fastapi', 'pytest', 'pydantic', 'cli-main', 'pyproject-scripts', 'django', 'unittest', or custom pack
     PRIMARY KEY (symbol_id, pack)
 );
 ```

@@ -54,7 +54,7 @@ Both Tier 1 presets and Tier 2 SQL `query:` rules operate on the same 10 core fa
 | `refs` | Canonical `to_symbol_id`, `ref_kind` (`call`/`load`/`annotation`/`attribute`), `resolution_status` | `forbid_usage`, `require_contract` (`calls`), `dead_symbols` |
 | `call_sites` | Resolved target, `arg_count`, `pos_args_json`, `kwargs_json`, `in_loop`, `in_async` | `call_contract` |
 | `dynamic_escapes` | `getattr`, `importlib`, `globals_locals`, `exec_eval`, `wildcard_import`, `dynamic_all` | `dead_symbols` (`uncertainty` & confidence downgrade) |
-| `entrypoints` *(derived)* | Roots from built-in packs (`fastapi`, `pytest`, `pydantic`, `cli-main`, `pyproject-scripts`) | `dead_symbols` |
+| `entrypoints` *(derived)* | Roots from built-in packs (`fastapi`, `pytest`, `pydantic`, `cli-main`, `pyproject-scripts`, `django`, `unittest`) and `[tool.pyward.entrypoint_packs]` | `dead_symbols` |
 
 For exact SQLite column types, foreign keys, and indexes, see [`docs/design-facts-and-rules.md`](https://github.com/th2zz/pyward/blob/main/docs/design-facts-and-rules.md).
 
@@ -70,7 +70,7 @@ For exact SQLite column types, foreign keys, and indexes, see [`docs/design-fact
    `resolve_class_member` in [`crates/pyward-core/src/resolver.rs`](https://github.com/th2zz/pyward/blob/main/crates/pyward-core/src/resolver.rs) currently traverses base classes in **breadth-first order** rather than Python's [C3 Method Resolution Order](https://docs.python.org/3/howto/mro.html). In diamond or cooperative multiple-inheritance hierarchies where C3 linearization visits a deeper ancestor of the left base before the right base (`class D(B, C)` where `B(A)` overrides `C`'s sibling or `super()` chain differs from BFS), `pyward` can link `self.method()` to a different base class method than Python selects at runtime.
 3. **Dead-code confidence & framework entry points:**
    - **Dynamic-escape confidence downgrade:** `dead_symbols` tracks `dynamic_escapes` per module (and propagates `wildcard_import` `from mod import *` uncertainty onto the wildcard target module). Affected symbols drop from `confidence = high` to `medium` with attached `uncertainty` notes; because `min_confidence` defaults to `high`, uncertain modules are suppressed rather than producing noisy false positives.
-   - **Built-in vs. custom entry points:** Built-in packs cover `fastapi`, `pytest`, `pydantic`, `cli-main`, and `pyproject-scripts`. Frameworks outside those packs (for example Django models/admin/views, `unittest.TestCase`, Click/Typer/Cleo commands, or FastAPI `include_router(..., dependencies=...)` router mounts) require explicit `entrypoints:` config or `exclude_modules:` scoping today (tracked in [`#10`](https://github.com/th2zz/pyward/issues/10) and [`#11`](https://github.com/th2zz/pyward/issues/11)).
+   - **Built-in vs. custom entry points:** Built-in packs cover `fastapi`, `pytest`, `pydantic`, `cli-main` (including Click/Typer/Cleo `Command` subclasses), `pyproject-scripts`, `django` (`Model`, `ModelAdmin`, `Migration`, `urls.path`/`re_path`, `BaseCommand`, template tags, signals, forms, `AppConfig`), and `unittest` (`TestCase`/`SimpleTestCase` subclasses and lifecycle methods). Project-specific decorator or module packs can be declared under `[tool.pyward.entrypoint_packs]` in `pyproject.toml`. FastAPI `include_router(..., dependencies=...)` router mounts remain tracked in [`#10`](https://github.com/th2zz/pyward/issues/10).
 
 ---
 
