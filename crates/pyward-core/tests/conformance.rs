@@ -1128,3 +1128,383 @@ rules:
         Some("app.routes:unauthenticated")
     );
 }
+
+#[test]
+fn dead_symbols_django_and_unittest_packs() {
+    let dir = TempDir::new().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("app/__init__.py", ""),
+            (
+                "app/models.py",
+                r"
+from django.db import models
+
+class Book(models.Model):
+    class Meta:
+        ordering = ['title']
+
+    def clean(self):
+        pass
+
+    def get_absolute_url(self):
+        return '/books/'
+
+    def unused_model_helper(self):
+        return 1
+
+class EBook(Book):
+    def save(self, *args, **kwargs):
+        pass
+",
+            ),
+            (
+                "app/admin.py",
+                r"
+from django.contrib import admin
+from app.models import Book
+
+@admin.register(Book)
+class BookAdmin(admin.ModelAdmin):
+    def get_queryset(self, request):
+        return super().get_queryset(request)
+
+    @admin.display(description='Title')
+    def formatted_title(self, obj):
+        return str(obj)
+
+class InlineNote(admin.TabularInline):
+    pass
+
+class LegacyBookAdmin:
+    pass
+
+admin.site.register(Book, LegacyBookAdmin)
+",
+            ),
+            ("app/migrations/__init__.py", ""),
+            (
+                "app/migrations/0001_initial.py",
+                r"
+from django.db import migrations
+
+def backfill_books(apps, schema_editor):
+    pass
+
+class Migration(migrations.Migration):
+    operations = [
+        migrations.RunPython(backfill_books),
+    ]
+",
+            ),
+            (
+                "app/views.py",
+                r"
+from django.views.generic import DetailView
+
+def book_list(request):
+    return []
+
+def legacy_home(request):
+    return []
+
+class BookDetailView(DetailView):
+    def get_context_data(self, **kwargs):
+        return {}
+
+def orphaned_view(request):
+    return []
+",
+            ),
+            (
+                "app/urls.py",
+                r"
+from django.urls import path, re_path
+from app import views
+from app.views import legacy_home
+
+urlpatterns = [
+    path('books/', views.book_list, name='book-list'),
+    re_path(
+        r'^books/(?P<pk>\d+)/$',
+        views.BookDetailView.as_view(),
+        name='book-detail',
+    ),
+    path('legacy/', legacy_home),
+]
+",
+            ),
+            (
+                "app/management/commands/sync_books.py",
+                r"
+from django.core.management.base import BaseCommand
+
+class Command(BaseCommand):
+    def add_arguments(self, parser):
+        pass
+
+    def handle(self, *args, **options):
+        return 'ok'
+",
+            ),
+            (
+                "app/templatetags/book_tags.py",
+                r"
+from django import template
+
+register = template.Library()
+
+@register.simple_tag
+def book_badge(book):
+    return str(book)
+
+@register.filter
+def upper_title(value):
+    return value.upper()
+",
+            ),
+            (
+                "app/signals.py",
+                r"
+from django.dispatch import receiver
+
+@receiver('post_save')
+def on_book_saved(sender, **kwargs):
+    pass
+",
+            ),
+            (
+                "app/apps.py",
+                r"
+from django.apps import AppConfig
+
+class BooksConfig(AppConfig):
+    def ready(self):
+        pass
+",
+            ),
+            (
+                "app/forms.py",
+                r"
+from django import forms
+
+class BookForm(forms.ModelForm):
+    class Meta:
+        fields = ['title']
+
+    def clean_title(self):
+        return 'clean'
+",
+            ),
+            ("tests/__init__.py", ""),
+            (
+                "tests/test_books.py",
+                r"
+import unittest
+from django.test import SimpleTestCase
+
+def setUpModule():
+    pass
+
+def unused_test_module_helper():
+    return 42
+
+class BaseBookTest(unittest.TestCase):
+    def setUp(self):
+        pass
+
+class BookModelTests(BaseBookTest):
+    def test_book_creation(self):
+        pass
+
+    def tearDown(self):
+        pass
+
+class BookPageTests(SimpleTestCase):
+    def test_home_page(self):
+        pass
+",
+            ),
+            (
+                "rules.yaml",
+                r"
+rules:
+  - id: django-dead-symbols
+    kind: dead_symbols
+    entrypoint_packs: [django, unittest]
+    message: Unused symbol
+",
+            ),
+        ],
+    );
+
+    let rules = load_rules(&dir.path().join("rules.yaml"), false).unwrap();
+    let mut store = FactStore::open(":memory:").unwrap();
+    store
+        .index_with_options(dir.path(), None, IndexOptions::in_memory(false))
+        .unwrap();
+    let diags = evaluate_rules(&mut store, dir.path(), &rules).unwrap();
+    let flagged: Vec<&str> = diags
+        .iter()
+        .filter_map(|d| d.primary_location.symbol.as_deref())
+        .collect();
+
+    assert_eq!(
+        flagged,
+        vec![
+            "app.models:Book.unused_model_helper",
+            "app.views:orphaned_view",
+            "tests.test_books:unused_test_module_helper",
+        ],
+        "unexpected dead symbols: {flagged:?}"
+    );
+}
+
+#[test]
+fn dead_symbols_cli_main_click_typer_cleo_and_custom_packs() {
+    let dir = TempDir::new().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            (
+                "pyproject.toml",
+                r#"
+[project]
+name = "demo-cli-ai"
+
+[tool.pyward.entrypoint_packs]
+ai-tools = ["tool", "function_tool"]
+dlt = ["dlt.resource", "dlt.source", "dlt.transformer"]
+
+[tool.pyward.entrypoint_packs.plugins]
+decorators = ["plugin_hook"]
+modules = ["pkg.boot.**"]
+symbols = ["pkg.extra:entry_fn"]
+inherits_from = ["pkg.base:BasePlugin"]
+"#,
+            ),
+            ("pkg/__init__.py", ""),
+            ("pkg/base.py", "class BasePlugin:\n    pass\n"),
+            ("pkg/boot.py", "def startup():\n    return 1\n"),
+            (
+                "pkg/extra.py",
+                "def entry_fn():\n    return 1\n\ndef dead_extra():\n    return 2\n",
+            ),
+            (
+                "pkg/cli.py",
+                r"
+import click
+from cleo.commands.command import Command
+
+class BaseCleoCommand(Command):
+    def configure(self):
+        pass
+
+class BuildCommand(BaseCleoCommand):
+    def handle(self):
+        return 0
+
+class ClickGroup(click.Group):
+    def invoke(self, ctx):
+        pass
+
+@click.command()
+def run_click():
+    pass
+
+@app.command()
+def run_typer():
+    pass
+
+def orphaned_cli_helper():
+    return 99
+",
+            ),
+            (
+                "pkg/ai.py",
+                r"
+import dlt
+from pkg.base import BasePlugin
+
+@tool
+def search_docs(q: str):
+    return q
+
+@function_tool()
+def fetch_weather(city: str):
+    return city
+
+@dlt.resource(table_name='users')
+def users_resource():
+    yield {'id': 1}
+
+@dlt.source
+def crm_source():
+    return [users_resource]
+
+@dlt.transformer
+def enrich_user(item):
+    return item
+
+@plugin_hook
+def my_plugin_hook():
+    pass
+
+class CustomPlugin(BasePlugin):
+    pass
+",
+            ),
+            (
+                "rules_cli_ai.yaml",
+                r"
+rules:
+  - id: dead-with-custom
+    kind: dead_symbols
+    entrypoint_packs: [cli-main, ai-tools, dlt, plugins]
+    message: Unused symbol
+",
+            ),
+            (
+                "rules_ai_only.yaml",
+                r"
+rules:
+  - id: dead-ai-only
+    kind: dead_symbols
+    in_modules: ['pkg.ai']
+    entrypoint_packs: [ai-tools]
+    message: Unused AI symbol
+",
+            ),
+        ],
+    );
+
+    let rules_all = load_rules(&dir.path().join("rules_cli_ai.yaml"), false).unwrap();
+    let mut store = FactStore::open(":memory:").unwrap();
+    store
+        .index_with_options(dir.path(), None, IndexOptions::in_memory(false))
+        .unwrap();
+    let diags_all = evaluate_rules(&mut store, dir.path(), &rules_all).unwrap();
+    let flagged_all: Vec<&str> = diags_all
+        .iter()
+        .filter_map(|d| d.primary_location.symbol.as_deref())
+        .collect();
+    assert_eq!(
+        flagged_all,
+        vec!["pkg.cli:orphaned_cli_helper", "pkg.extra:dead_extra",],
+        "unexpected dead symbols: {flagged_all:?}"
+    );
+
+    // Ensure custom pack filtering does not bleed across packs (`ai-tools` excludes `dlt` & `plugins`).
+    let rules_ai = load_rules(&dir.path().join("rules_ai_only.yaml"), false).unwrap();
+    let diags_ai = evaluate_rules(&mut store, dir.path(), &rules_ai).unwrap();
+    let flagged_ai: Vec<&str> = diags_ai
+        .iter()
+        .filter_map(|d| d.primary_location.symbol.as_deref())
+        .collect();
+    assert!(!flagged_ai.contains(&"pkg.ai:search_docs"));
+    assert!(!flagged_ai.contains(&"pkg.ai:fetch_weather"));
+    assert!(flagged_ai.contains(&"pkg.ai:crm_source"));
+    assert!(flagged_ai.contains(&"pkg.ai:enrich_user"));
+    assert!(flagged_ai.contains(&"pkg.ai:my_plugin_hook"));
+}

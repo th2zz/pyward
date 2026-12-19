@@ -72,7 +72,7 @@
 - Tracked `v0.3.x+` follow-up enhancements on GitHub:
   - [`#9`](https://github.com/th2zz/pyward/issues/9) Compress `file_cache` / `workspace_cache` blobs with `zstd` and skip unused `call_sites` on Tier 1 runs.
   - [`#10`](https://github.com/th2zz/pyward/issues/10) Propagate FastAPI `include_router(..., dependencies=...)` router-mount dependencies for `require_contract`.
-  - [`#11`](https://github.com/th2zz/pyward/issues/11) Add built-in entrypoint packs for Django, `unittest.TestCase`, CLI frameworks (Click/Typer/Cleo), and custom decorator packs.
+  - [`#11`](https://github.com/th2zz/pyward/issues/11) Add built-in entrypoint packs for Django, `unittest.TestCase`, CLI frameworks (Click/Typer/Cleo), and custom decorator packs *(implemented)*.
   - [`#12`](https://github.com/th2zz/pyward/issues/12) Add `ignore_nested_functions` (`dead_symbols`) and `exclude_through` (`forbid_import_path`).
   - [`#13`](https://github.com/th2zz/pyward/issues/13) Optional type-annotated receiver method matching for `call_contract` and `forbid_usage`.
 - Official GitHub Action with PR diff gating (`--diff`) and SARIF upload for GitHub Code Scanning.

@@ -35,7 +35,7 @@ crates/
       globmatch.rs  # Module (** / *) and symbol (mod:** :sym) pattern matching
       extractor.rs  # Pass 1 parallel AST extraction via ruff_python_parser + rayon
       resolver.rs   # Pass 2 whole-workspace cross-file linking
-      entrypoints.rs# 5 framework packs (fastapi, pytest, pydantic, cli-main, pyproject-scripts)
+      entrypoints.rs# 7 built-in packs (fastapi, pytest, pydantic, cli-main, pyproject-scripts, django, unittest) + custom packs
       rules.rs      # YAML rule & companion *_test.yaml parser/validator
       engine.rs     # Tier 1 evaluators (BFS witness paths) + Tier 2 rusqlite query_only
       suppressions.rs

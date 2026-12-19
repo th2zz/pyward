@@ -122,7 +122,7 @@ One HTTP timeout rule is only a starting point. Across human and agent-generated
 - **Architecture & layer boundaries (`forbid_import_path`, `restrict_import`):** Block transitive layer leaks (with hop-by-hop witness paths) and restrict SDKs like `httpx`, `sqlalchemy`, or `redis` to dedicated adapters while exempting safe exceptions such as `httpx:*Error`.
 - **Call-site & safety contracts (`call_contract`, `forbid_usage`):** Enforce required kwargs (`timeout=`), forbid `shell=True`, ban f-string/`str.format` SQL, catch blocking I/O in `async` functions or loops, and centralize `os.getenv`/`os.environ`/`BaseSettings` reads.
 - **Framework & structural contracts (`require_contract`):** Require route decorators (`@router.post`) to carry auth dependencies or permission checks, enforce `@dataclass(kw_only=True)`, and bound core functions by annotations and line count.
-- **Entry-point-aware dead code (`dead_symbols`):** Detect unreachable functions, classes, and methods from FastAPI, pytest, Pydantic, and CLI entry points with `dynamic_escapes` confidence scoring.
+- **Entry-point-aware dead code (`dead_symbols`):** Detect unreachable functions, classes, and methods from FastAPI, Django, `unittest`, pytest, Pydantic, and CLI (`Click`/`Typer`/`Cleo`) entry points—plus custom `[tool.pyward.entrypoint_packs]`—with `dynamic_escapes` confidence scoring.
 - **Bespoke relational invariants (Tier 2 SQL `query:`):** Drop down to read-only SQLite SQL over the 10 core fact tables + `entrypoints` when a policy requires custom multi-table joins.
 - **Anti-cheating suppression control (`allow_inline_ignore: false`):** Coding agents cannot silence rules with inline comments unless a maintainer explicitly opts a rule in and requires a `-- <reason>`.
 

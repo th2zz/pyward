@@ -637,7 +637,13 @@ fn run_presets(args: &PresetsArgs) -> i32 {
             if let Some(info) = map.get(name).and_then(Value::as_object) {
                 let summary = info.get("summary").and_then(Value::as_str).unwrap_or("");
                 println!("  * {name}: {summary}");
-                for field_key in ["required", "optional", "where_keys", "clause_keys"] {
+                for field_key in [
+                    "required",
+                    "optional",
+                    "where_keys",
+                    "clause_keys",
+                    "builtin_packs",
+                ] {
                     if let Some(arr) = info.get(field_key).and_then(Value::as_array)
                         && !arr.is_empty()
                     {

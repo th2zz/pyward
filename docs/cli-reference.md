@@ -95,12 +95,16 @@ Without `--source-root`, `pyward` automatically detects:
 - `[tool.uv.workspace].members` in root `pyproject.toml`
 - Unique nested `pyproject.toml` subpackages (for example `backend/` in monorepos)
 
-Override or add persistent excludes in root `pyproject.toml`:
+Override or add persistent excludes and reusable custom `dead_symbols` entrypoint packs in root `pyproject.toml`:
 
 ```toml
 [tool.pyward]
 source_roots = ["backend"]
 exclude = ["tests/**", "examples/**", "*_pb2.py"]
+
+[tool.pyward.entrypoint_packs]
+ai-tools = ["tool", "function_tool"]
+dlt = ["dlt.resource", "dlt.source", "dlt.transformer"]
 ```
 
 When `--source-root` is omitted and zero internal imports resolve, `pyward` emits a `--source-root` hint on `stderr`.

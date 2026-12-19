@@ -5,6 +5,12 @@ All notable changes to `pyward` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Django, `unittest`, and Expanded CLI Entry-Point Packs ([`entrypoints.rs`](crates/pyward-core/src/entrypoints.rs), [`rules.rs`](crates/pyward-core/src/rules.rs)):** Added built-in `django` (`Model`, `ModelAdmin`, `Migration`, `urls.path`/`re_path`/`url` targets, CBVs, `BaseCommand`, template tags, `@receiver`, `Form`/`ModelForm`, `AppConfig`) and `unittest` (`TestCase`/`SimpleTestCase` subclasses and `test_*`/`setUp*`/`tearDown*` lifecycle hooks) packs, and expanded `cli-main` to detect Click, Typer, and Cleo `Command` subclasses and their lifecycle methods.
+- **Custom `[tool.pyward.entrypoint_packs]` in `pyproject.toml` ([`discovery.rs`](crates/pyward-core/src/discovery.rs), [`entrypoints.rs`](crates/pyward-core/src/entrypoints.rs), [`engine.rs`](crates/pyward-core/src/engine.rs)):** Added reusable named entrypoint/decorator packs declared as decorator lists or `{ decorators, modules, symbols, inherits_from }` tables in `pyproject.toml` and isolated per-pack filtering in `dead_symbols`.
+
 ## [0.3.0] - 2026-12-11
 
 ### Added

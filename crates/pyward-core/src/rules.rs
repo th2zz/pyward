@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
 use serde_yaml::{Mapping, Value as YamlValue};
 
+use crate::entrypoints::BUILTIN_PACKS;
 use crate::error::PywardError;
 
 const VALID_SEVERITIES: [&str; 3] = ["error", "warning", "info"];
@@ -258,6 +259,7 @@ pub fn preset_capabilities_json() -> JsonValue {
                 "min_confidence",
                 "suggest",
             ],
+            "builtin_packs": BUILTIN_PACKS,
         },
     })
 }

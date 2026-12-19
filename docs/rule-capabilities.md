@@ -106,7 +106,7 @@ Finds symbols unreachable from declared entry points and downgrades confidence w
 - **Optional:**
   - `in_modules` / `exclude_modules` (module globs scoping reported diagnostics)
   - `entrypoints`: `{modules: [...], symbols: [...], decorators: [...]}`
-  - `entrypoint_packs`: list (e.g. `["fastapi", "pytest", "pydantic", "cli-main", "pyproject-scripts"]`)
+  - `entrypoint_packs`: list of built-in packs (`["fastapi", "pytest", "pydantic", "cli-main", "pyproject-scripts", "django", "unittest"]`) and/or custom pack names declared under `[tool.pyward.entrypoint_packs]` in `pyproject.toml`
   - `include_kinds` (default `["function", "async_function", "class", "method"]`)
   - `ignore_dunder` (bool, default `true`)
   - `ignore_public_all_exports` (bool, default `true`)

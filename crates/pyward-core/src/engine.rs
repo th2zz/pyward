@@ -6,9 +6,9 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::diagnostics::{Diagnostic, Location, UncertaintyNote, WitnessHop};
-use crate::entrypoints::{BUILTIN_PACKS, populate_entrypoints};
+use crate::entrypoints::populate_entrypoints;
 use crate::error::PywardError;
-use crate::globmatch::{fnmatch_case, match_any, match_module, match_symbol};
+use crate::globmatch::{decorator_matches, fnmatch_case, match_any, match_module, match_symbol};
 use crate::models::{
     EntrypointMap, RawSymbol, ResolvedDecorator, ResolvedInherit, ResolvedParameter, ResolvedRef,
     ResolvedWorkspace,
@@ -105,30 +105,6 @@ impl<'a> EvalIndex<'a> {
             symbol_by_id,
         }
     }
-}
-
-fn decorator_matches(
-    decorator_expr: &str,
-    root_name: &str,
-    attr_name: Option<&str>,
-    resolved_symbol_id: Option<&str>,
-    patterns: &[String],
-) -> bool {
-    let head = decorator_expr.split('(').next().unwrap_or("").trim();
-    let short_attr = attr_name.map_or_else(|| root_name.to_owned(), |a| format!("{root_name}.{a}"));
-    let candidates = [decorator_expr, head, short_attr.as_str()];
-
-    for pat in patterns {
-        if let Some(res_id) = resolved_symbol_id
-            && match_symbol(res_id, pat)
-        {
-            return true;
-        }
-        if candidates.iter().any(|c| fnmatch_case(c, pat)) {
-            return true;
-        }
-    }
-    false
 }
 
 fn build_import_hops(snippets: &mut SnippetReader<'_>, path: &[ImportHop<'_>]) -> Vec<WitnessHop> {
@@ -1245,10 +1221,7 @@ fn eval_dead_symbols_in_memory<'a>(
     let mut roots: BTreeSet<&str> = BTreeSet::new();
     let ep_pack_set: BTreeSet<&str> = cfg.entrypoint_packs.iter().map(String::as_str).collect();
     for (ep_sym, pack_str) in entrypoints.keys() {
-        if ep_pack_set.is_empty()
-            || ep_pack_set.contains(pack_str.as_str())
-            || !BUILTIN_PACKS.contains(&pack_str.as_str())
-        {
+        if ep_pack_set.is_empty() || ep_pack_set.contains(pack_str.as_str()) {
             roots.insert(ep_sym.as_str());
         }
     }
@@ -1481,15 +1454,7 @@ fn eval_dead_symbols(
     cfg: &DeadSymbolsConfig,
 ) -> Result<Vec<Diagnostic>, PywardError> {
     if !cfg.entrypoint_packs.is_empty() {
-        let known_requested: Vec<String> = cfg
-            .entrypoint_packs
-            .iter()
-            .filter(|p| BUILTIN_PACKS.contains(&p.as_str()))
-            .cloned()
-            .collect();
-        if !known_requested.is_empty() {
-            populate_entrypoints(store, root, Some(&known_requested))?;
-        }
+        populate_entrypoints(store, root, Some(&cfg.entrypoint_packs))?;
     }
 
     let _ = store.workspace_or_load()?;
