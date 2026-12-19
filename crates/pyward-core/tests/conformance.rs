@@ -1311,6 +1311,6 @@ rules:
 
     // Evaluate call_contract: finally loads call_sites.
     let cc_diags = evaluate_rules(&mut store, dir.path(), &contract_rule).unwrap();
-    assert!(cc_diags.is_empty());
+    assert_eq!(cc_diags.as_slice(), &[]);
     assert_eq!(store.loaded_slices(), WorkspaceSlices::ALL);
 }

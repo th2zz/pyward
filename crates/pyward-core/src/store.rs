@@ -2328,9 +2328,9 @@ mod tests {
                 .unwrap();
             store.workspace().unwrap().clone()
         };
-        assert!(!full_ws.refs.is_empty());
-        assert!(!full_ws.parameters.is_empty());
-        assert!(!full_ws.call_sites.is_empty());
+        assert_ne!(full_ws.refs.as_slice(), &[]);
+        assert_ne!(full_ws.parameters.as_slice(), &[]);
+        assert_ne!(full_ws.call_sites.as_slice(), &[]);
 
         let mut lazy = FactStore::open(db_str).unwrap();
         lazy.index_with_options(
@@ -2341,9 +2341,9 @@ mod tests {
         .unwrap();
         assert_eq!(lazy.loaded_slices(), WorkspaceSlices::NONE);
         assert_eq!(lazy.workspace().unwrap().modules, full_ws.modules);
-        assert!(lazy.workspace().unwrap().refs.is_empty());
-        assert!(lazy.workspace().unwrap().parameters.is_empty());
-        assert!(lazy.workspace().unwrap().call_sites.is_empty());
+        assert_eq!(lazy.workspace().unwrap().refs.as_slice(), &[]);
+        assert_eq!(lazy.workspace().unwrap().parameters.as_slice(), &[]);
+        assert_eq!(lazy.workspace().unwrap().call_sites.as_slice(), &[]);
 
         // Demand only refs; parameters and call_sites must stay unloaded.
         let refs_only = WorkspaceSlices {
@@ -2354,8 +2354,8 @@ mod tests {
         lazy.workspace_or_load_slices(refs_only).unwrap();
         assert_eq!(lazy.loaded_slices(), refs_only);
         assert_eq!(lazy.workspace().unwrap().refs, full_ws.refs);
-        assert!(lazy.workspace().unwrap().parameters.is_empty());
-        assert!(lazy.workspace().unwrap().call_sites.is_empty());
+        assert_eq!(lazy.workspace().unwrap().parameters.as_slice(), &[]);
+        assert_eq!(lazy.workspace().unwrap().call_sites.as_slice(), &[]);
 
         // Materializing SQLite must load remaining slices before writing fact tables.
         lazy.ensure_sqlite_materialized().unwrap();
