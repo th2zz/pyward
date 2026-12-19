@@ -6,23 +6,401 @@ use std::time::Instant;
 use rayon::prelude::*;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Transaction, params};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::discovery::{DiscoveredModule, discover_modules_with_excludes};
 use crate::error::PywardError;
 use crate::extractor::extract_file_facts;
-use crate::models::{EntrypointMap, IndexStats, RawModuleFacts, RawSymbol, ResolvedWorkspace};
+use crate::models::{
+    EntrypointMap, IndexStats, RawDynamicEscape, RawModuleFacts, RawSymbol, ResolvedCallSite,
+    ResolvedDecorator, ResolvedImport, ResolvedInherit, ResolvedModule, ResolvedParameter,
+    ResolvedReexport, ResolvedRef, ResolvedWorkspace, WorkspaceSlices,
+};
 use crate::resolver::resolve_workspace;
 use crate::schema::{ALL_FACT_TABLES, FACT_INDEX_NAMES, FACT_INDEXES_SQL, init_db};
 
+/// Default zstd compression level for `file_cache` and `workspace_cache` blobs.
+const ZSTD_LEVEL: i32 = 3;
+
+fn compress_blob(raw: &[u8]) -> Result<Vec<u8>, PywardError> {
+    Ok(zstd::bulk::compress(raw, ZSTD_LEVEL)?)
+}
+
+fn decompress_blob(compressed: &[u8]) -> Result<Vec<u8>, PywardError> {
+    Ok(zstd::stream::decode_all(compressed)?)
+}
+
+fn encode_raw_module(facts: &RawModuleFacts) -> Result<Vec<u8>, PywardError> {
+    let raw = postcard::to_allocvec(facts)?;
+    compress_blob(&raw)
+}
+
+fn decode_raw_module(blob: &[u8]) -> Result<RawModuleFacts, PywardError> {
+    let raw = decompress_blob(blob)?;
+    Ok(postcard::from_bytes(&raw)?)
+}
+
+struct StringInterner<'a> {
+    indices: HashMap<&'a str, u32>,
+    strings: Vec<&'a str>,
+}
+
+impl<'a> StringInterner<'a> {
+    fn new() -> Self {
+        Self {
+            indices: HashMap::new(),
+            strings: Vec::new(),
+        }
+    }
+
+    fn intern(&mut self, s: &'a str) -> Result<u32, PywardError> {
+        if let Some(&idx) = self.indices.get(s) {
+            return Ok(idx);
+        }
+        let idx = u32::try_from(self.strings.len()).map_err(|_| {
+            PywardError::SqlQuery("Cache string table exceeded u32::MAX entries".to_owned())
+        })?;
+        self.strings.push(s);
+        self.indices.insert(s, idx);
+        Ok(idx)
+    }
+
+    fn intern_opt(&mut self, s: Option<&'a str>) -> Result<Option<u32>, PywardError> {
+        s.map(|val| self.intern(val)).transpose()
+    }
+}
+
+fn lookup_str(table: &[String], idx: u32) -> Result<String, PywardError> {
+    table
+        .get(idx as usize)
+        .cloned()
+        .ok_or_else(|| PywardError::SqlQuery(format!("Corrupt cache string index {idx}")))
+}
+
+fn lookup_opt(table: &[String], idx: Option<u32>) -> Result<Option<String>, PywardError> {
+    idx.map(|i| lookup_str(table, i)).transpose()
+}
+
+#[derive(Serialize)]
+struct CachedWorkspaceCoreRef<'a> {
+    modules: &'a [ResolvedModule],
+    symbols: &'a [RawSymbol],
+    imports: &'a [ResolvedImport],
+    reexports: &'a [ResolvedReexport],
+    inherits: &'a [ResolvedInherit],
+    decorators: &'a [ResolvedDecorator],
+    dynamic_escapes: &'a [RawDynamicEscape],
+}
+
+#[derive(Deserialize)]
+struct CachedWorkspaceCore {
+    modules: Vec<ResolvedModule>,
+    symbols: Vec<RawSymbol>,
+    imports: Vec<ResolvedImport>,
+    reexports: Vec<ResolvedReexport>,
+    inherits: Vec<ResolvedInherit>,
+    decorators: Vec<ResolvedDecorator>,
+    dynamic_escapes: Vec<RawDynamicEscape>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedRefRow {
+    from_module_id: u32,
+    from_symbol_id: u32,
+    to_symbol_id: Option<u32>,
+    raw_expr: u32,
+    ref_kind: u32,
+    resolution_status: u32,
+    line: usize,
+    col: usize,
+}
+
+#[derive(Serialize)]
+struct CachedRefsBlobRef<'a> {
+    strings: Vec<&'a str>,
+    rows: Vec<CachedRefRow>,
+}
+
+#[derive(Deserialize)]
+struct CachedRefsBlob {
+    strings: Vec<String>,
+    rows: Vec<CachedRefRow>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedParameterRow {
+    symbol_id: u32,
+    name: u32,
+    position: usize,
+    kind: u32,
+    annotation_expr: Option<u32>,
+    annotation_symbol_id: Option<u32>,
+    default_expr: Option<u32>,
+    default_call_symbol_id: Option<u32>,
+    line: usize,
+    col: usize,
+}
+
+#[derive(Serialize)]
+struct CachedParametersBlobRef<'a> {
+    strings: Vec<&'a str>,
+    rows: Vec<CachedParameterRow>,
+}
+
+#[derive(Deserialize)]
+struct CachedParametersBlob {
+    strings: Vec<String>,
+    rows: Vec<CachedParameterRow>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedCallSiteRow {
+    from_module_id: u32,
+    from_symbol_id: u32,
+    to_symbol_id: Option<u32>,
+    raw_expr: u32,
+    arg_count: usize,
+    pos_args_json: u32,
+    kwargs_json: u32,
+    in_loop: bool,
+    in_async: bool,
+    line: usize,
+    col: usize,
+}
+
+#[derive(Serialize)]
+struct CachedCallSitesBlobRef<'a> {
+    strings: Vec<&'a str>,
+    rows: Vec<CachedCallSiteRow>,
+}
+
+#[derive(Deserialize)]
+struct CachedCallSitesBlob {
+    strings: Vec<String>,
+    rows: Vec<CachedCallSiteRow>,
+}
+
+struct WorkspaceCacheBlobs {
+    core: Vec<u8>,
+    refs: Vec<u8>,
+    parameters: Vec<u8>,
+    call_sites: Vec<u8>,
+}
+
+fn encode_core_blob(workspace: &ResolvedWorkspace) -> Result<Vec<u8>, PywardError> {
+    let payload = CachedWorkspaceCoreRef {
+        modules: &workspace.modules,
+        symbols: &workspace.symbols,
+        imports: &workspace.imports,
+        reexports: &workspace.reexports,
+        inherits: &workspace.inherits,
+        decorators: &workspace.decorators,
+        dynamic_escapes: &workspace.dynamic_escapes,
+    };
+    let raw = postcard::to_allocvec(&payload)?;
+    compress_blob(&raw)
+}
+
+fn decode_core_blob(blob: &[u8]) -> Result<ResolvedWorkspace, PywardError> {
+    let raw = decompress_blob(blob)?;
+    let core: CachedWorkspaceCore = postcard::from_bytes(&raw)?;
+    Ok(ResolvedWorkspace {
+        modules: core.modules,
+        symbols: core.symbols,
+        imports: core.imports,
+        reexports: core.reexports,
+        inherits: core.inherits,
+        decorators: core.decorators,
+        parameters: Vec::new(),
+        refs: Vec::new(),
+        call_sites: Vec::new(),
+        dynamic_escapes: core.dynamic_escapes,
+    })
+}
+
+fn encode_refs_blob(refs: &[ResolvedRef]) -> Result<Vec<u8>, PywardError> {
+    let mut interner = StringInterner::new();
+    let mut rows = Vec::with_capacity(refs.len());
+    for r in refs {
+        rows.push(CachedRefRow {
+            from_module_id: interner.intern(&r.from_module_id)?,
+            from_symbol_id: interner.intern(&r.from_symbol_id)?,
+            to_symbol_id: interner.intern_opt(r.to_symbol_id.as_deref())?,
+            raw_expr: interner.intern(&r.raw_expr)?,
+            ref_kind: interner.intern(&r.ref_kind)?,
+            resolution_status: interner.intern(&r.resolution_status)?,
+            line: r.line,
+            col: r.col,
+        });
+    }
+    let payload = CachedRefsBlobRef {
+        strings: interner.strings,
+        rows,
+    };
+    let raw = postcard::to_allocvec(&payload)?;
+    compress_blob(&raw)
+}
+
+fn decode_refs_blob(blob: &[u8]) -> Result<Vec<ResolvedRef>, PywardError> {
+    let raw = decompress_blob(blob)?;
+    let decoded: CachedRefsBlob = postcard::from_bytes(&raw)?;
+    let mut out = Vec::with_capacity(decoded.rows.len());
+    for r in decoded.rows {
+        out.push(ResolvedRef {
+            from_module_id: lookup_str(&decoded.strings, r.from_module_id)?,
+            from_symbol_id: lookup_str(&decoded.strings, r.from_symbol_id)?,
+            to_symbol_id: lookup_opt(&decoded.strings, r.to_symbol_id)?,
+            raw_expr: lookup_str(&decoded.strings, r.raw_expr)?,
+            ref_kind: lookup_str(&decoded.strings, r.ref_kind)?,
+            resolution_status: lookup_str(&decoded.strings, r.resolution_status)?,
+            line: r.line,
+            col: r.col,
+        });
+    }
+    Ok(out)
+}
+
+fn encode_parameters_blob(parameters: &[ResolvedParameter]) -> Result<Vec<u8>, PywardError> {
+    let mut interner = StringInterner::new();
+    let mut rows = Vec::with_capacity(parameters.len());
+    for p in parameters {
+        rows.push(CachedParameterRow {
+            symbol_id: interner.intern(&p.symbol_id)?,
+            name: interner.intern(&p.name)?,
+            position: p.position,
+            kind: interner.intern(&p.kind)?,
+            annotation_expr: interner.intern_opt(p.annotation_expr.as_deref())?,
+            annotation_symbol_id: interner.intern_opt(p.annotation_symbol_id.as_deref())?,
+            default_expr: interner.intern_opt(p.default_expr.as_deref())?,
+            default_call_symbol_id: interner.intern_opt(p.default_call_symbol_id.as_deref())?,
+            line: p.line,
+            col: p.col,
+        });
+    }
+    let payload = CachedParametersBlobRef {
+        strings: interner.strings,
+        rows,
+    };
+    let raw = postcard::to_allocvec(&payload)?;
+    compress_blob(&raw)
+}
+
+fn decode_parameters_blob(blob: &[u8]) -> Result<Vec<ResolvedParameter>, PywardError> {
+    let raw = decompress_blob(blob)?;
+    let decoded: CachedParametersBlob = postcard::from_bytes(&raw)?;
+    let mut out = Vec::with_capacity(decoded.rows.len());
+    for p in decoded.rows {
+        out.push(ResolvedParameter {
+            symbol_id: lookup_str(&decoded.strings, p.symbol_id)?,
+            name: lookup_str(&decoded.strings, p.name)?,
+            position: p.position,
+            kind: lookup_str(&decoded.strings, p.kind)?,
+            annotation_expr: lookup_opt(&decoded.strings, p.annotation_expr)?,
+            annotation_symbol_id: lookup_opt(&decoded.strings, p.annotation_symbol_id)?,
+            default_expr: lookup_opt(&decoded.strings, p.default_expr)?,
+            default_call_symbol_id: lookup_opt(&decoded.strings, p.default_call_symbol_id)?,
+            line: p.line,
+            col: p.col,
+        });
+    }
+    Ok(out)
+}
+
+fn encode_call_sites_blob(call_sites: &[ResolvedCallSite]) -> Result<Vec<u8>, PywardError> {
+    let mut interner = StringInterner::new();
+    let mut rows = Vec::with_capacity(call_sites.len());
+    for cs in call_sites {
+        rows.push(CachedCallSiteRow {
+            from_module_id: interner.intern(&cs.from_module_id)?,
+            from_symbol_id: interner.intern(&cs.from_symbol_id)?,
+            to_symbol_id: interner.intern_opt(cs.to_symbol_id.as_deref())?,
+            raw_expr: interner.intern(&cs.raw_expr)?,
+            arg_count: cs.arg_count,
+            pos_args_json: interner.intern(&cs.pos_args_json)?,
+            kwargs_json: interner.intern(&cs.kwargs_json)?,
+            in_loop: cs.in_loop,
+            in_async: cs.in_async,
+            line: cs.line,
+            col: cs.col,
+        });
+    }
+    let payload = CachedCallSitesBlobRef {
+        strings: interner.strings,
+        rows,
+    };
+    let raw = postcard::to_allocvec(&payload)?;
+    compress_blob(&raw)
+}
+
+fn decode_call_sites_blob(blob: &[u8]) -> Result<Vec<ResolvedCallSite>, PywardError> {
+    let raw = decompress_blob(blob)?;
+    let decoded: CachedCallSitesBlob = postcard::from_bytes(&raw)?;
+    let mut out = Vec::with_capacity(decoded.rows.len());
+    for cs in decoded.rows {
+        out.push(ResolvedCallSite {
+            from_module_id: lookup_str(&decoded.strings, cs.from_module_id)?,
+            from_symbol_id: lookup_str(&decoded.strings, cs.from_symbol_id)?,
+            to_symbol_id: lookup_opt(&decoded.strings, cs.to_symbol_id)?,
+            raw_expr: lookup_str(&decoded.strings, cs.raw_expr)?,
+            arg_count: cs.arg_count,
+            pos_args_json: lookup_str(&decoded.strings, cs.pos_args_json)?,
+            kwargs_json: lookup_str(&decoded.strings, cs.kwargs_json)?,
+            in_loop: cs.in_loop,
+            in_async: cs.in_async,
+            line: cs.line,
+            col: cs.col,
+        });
+    }
+    Ok(out)
+}
+
+fn encode_workspace_blobs(
+    workspace: &ResolvedWorkspace,
+) -> Result<WorkspaceCacheBlobs, PywardError> {
+    let (core_res, (refs_res, (params_res, calls_res))) = rayon::join(
+        || encode_core_blob(workspace),
+        || {
+            rayon::join(
+                || encode_refs_blob(&workspace.refs),
+                || {
+                    rayon::join(
+                        || encode_parameters_blob(&workspace.parameters),
+                        || encode_call_sites_blob(&workspace.call_sites),
+                    )
+                },
+            )
+        },
+    );
+    Ok(WorkspaceCacheBlobs {
+        core: core_res?,
+        refs: refs_res?,
+        parameters: params_res?,
+        call_sites: calls_res?,
+    })
+}
+
 /// Configuration controlling indexing persistence and statistics behavior.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexOptions {
     pub force: bool,
     pub materialize_sqlite: bool,
     pub compute_stats: bool,
     pub excludes: Vec<String>,
+    pub load_slices: WorkspaceSlices,
+}
+
+impl Default for IndexOptions {
+    fn default() -> Self {
+        Self {
+            force: false,
+            materialize_sqlite: false,
+            compute_stats: false,
+            excludes: Vec::new(),
+            load_slices: WorkspaceSlices::ALL,
+        }
+    }
 }
 
 impl IndexOptions {
@@ -33,6 +411,7 @@ impl IndexOptions {
             materialize_sqlite: true,
             compute_stats: true,
             excludes: Vec::new(),
+            load_slices: WorkspaceSlices::ALL,
         }
     }
 
@@ -43,6 +422,7 @@ impl IndexOptions {
             materialize_sqlite: false,
             compute_stats: false,
             excludes: Vec::new(),
+            load_slices: WorkspaceSlices::ALL,
         }
     }
 
@@ -50,6 +430,13 @@ impl IndexOptions {
     #[must_use]
     pub fn with_excludes(mut self, excludes: Vec<String>) -> Self {
         self.excludes = excludes;
+        self
+    }
+
+    /// Restrict warm-cache deserialization to the requested heavy workspace slices.
+    #[must_use]
+    pub fn with_slices(mut self, slices: WorkspaceSlices) -> Self {
+        self.load_slices = slices;
         self
     }
 }
@@ -240,11 +627,12 @@ fn compute_in_memory_ref_status_counts(workspace: &ResolvedWorkspace) -> BTreeMa
     counts
 }
 
-/// Manages persistence, binary `postcard` caching, and in-memory evaluation state.
+/// Manages persistence, zstd-compressed binary `postcard` caching, and in-memory evaluation state.
 pub struct FactStore {
     conn: Connection,
     db_path_str: String,
     workspace: Option<ResolvedWorkspace>,
+    loaded_slices: WorkspaceSlices,
     workspace_fp: Option<String>,
     entrypoints: EntrypointMap,
     sqlite_facts_stale: bool,
@@ -270,6 +658,7 @@ impl FactStore {
             conn,
             db_path_str: db_path.to_owned(),
             workspace: None,
+            loaded_slices: WorkspaceSlices::NONE,
             workspace_fp: None,
             entrypoints: EntrypointMap::new(),
             sqlite_facts_stale: false,
@@ -290,31 +679,245 @@ impl FactStore {
         self.workspace.as_ref()
     }
 
-    /// Borrow the currently indexed workspace, loading `workspace_cache` from SQLite if needed.
-    pub fn workspace_or_load(&mut self) -> Result<&ResolvedWorkspace, PywardError> {
-        if self.workspace.is_none()
-            && let Ok((fp, blob)) = self.conn.query_row(
-                "SELECT workspace_fp, workspace_blob FROM workspace_cache WHERE id = 1;",
-                [],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
-            )
-        {
-            let ws: ResolvedWorkspace = postcard::from_bytes(&blob)?;
-            let sqlite_fp: Option<String> = self
-                .conn
-                .query_row(
-                    "SELECT value FROM meta WHERE key = 'sqlite_workspace_fp';",
-                    [],
-                    |row| row.get(0),
-                )
-                .ok();
-            self.sqlite_facts_stale = sqlite_fp.as_deref() != Some(fp.as_str());
-            if !self.sqlite_facts_stale {
-                self.entrypoints = self.load_entrypoints_from_sqlite()?;
-                self.sqlite_entrypoints_stale = false;
+    /// Return which optional heavy slices are currently loaded in memory.
+    pub fn loaded_slices(&self) -> WorkspaceSlices {
+        self.loaded_slices
+    }
+
+    fn load_missing_slices(&mut self, needed: WorkspaceSlices) -> Result<(), PywardError> {
+        let missing = self.loaded_slices.missing(needed);
+        if missing.refs || missing.parameters || missing.call_sites {
+            let mut cols = Vec::with_capacity(3);
+            if missing.refs {
+                cols.push("refs_blob");
             }
-            self.workspace = Some(ws);
-            self.workspace_fp = Some(fp);
+            if missing.parameters {
+                cols.push("parameters_blob");
+            }
+            if missing.call_sites {
+                cols.push("call_sites_blob");
+            }
+            let sql = format!(
+                "SELECT {} FROM workspace_cache WHERE id = 1;",
+                cols.join(", ")
+            );
+            let raw_blobs: Vec<Vec<u8>> = self.conn.query_row(&sql, [], |row| {
+                let mut out = Vec::with_capacity(cols.len());
+                for idx in 0..cols.len() {
+                    out.push(row.get::<_, Vec<u8>>(idx)?);
+                }
+                Ok(out)
+            })?;
+
+            let mut iter = raw_blobs.into_iter();
+            let refs_blob = if missing.refs { iter.next() } else { None };
+            let params_blob = if missing.parameters {
+                iter.next()
+            } else {
+                None
+            };
+            let calls_blob = if missing.call_sites {
+                iter.next()
+            } else {
+                None
+            };
+
+            let (refs_res, (params_res, calls_res)) = rayon::join(
+                || refs_blob.as_deref().map(decode_refs_blob).transpose(),
+                || {
+                    rayon::join(
+                        || {
+                            params_blob
+                                .as_deref()
+                                .map(decode_parameters_blob)
+                                .transpose()
+                        },
+                        || {
+                            calls_blob
+                                .as_deref()
+                                .map(decode_call_sites_blob)
+                                .transpose()
+                        },
+                    )
+                },
+            );
+
+            let refs = refs_res?;
+            let parameters = params_res?;
+            let call_sites = calls_res?;
+
+            if let Some(ws) = self.workspace.as_mut() {
+                if let Some(r) = refs {
+                    ws.refs = r;
+                    self.loaded_slices.refs = true;
+                }
+                if let Some(p) = parameters {
+                    ws.parameters = p;
+                    self.loaded_slices.parameters = true;
+                }
+                if let Some(c) = call_sites {
+                    ws.call_sites = c;
+                    self.loaded_slices.call_sites = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn try_load_workspace_from_cache(
+        &self,
+        expected_fp: Option<&str>,
+        slices: WorkspaceSlices,
+    ) -> Result<Option<(String, ResolvedWorkspace)>, PywardError> {
+        struct RawWorkspaceRow {
+            fp: String,
+            core_blob: Vec<u8>,
+            refs_blob: Option<Vec<u8>>,
+            params_blob: Option<Vec<u8>>,
+            calls_blob: Option<Vec<u8>>,
+        }
+
+        let mut cols = vec!["workspace_fp", "core_blob"];
+        if slices.refs {
+            cols.push("refs_blob");
+        }
+        if slices.parameters {
+            cols.push("parameters_blob");
+        }
+        if slices.call_sites {
+            cols.push("call_sites_blob");
+        }
+
+        let (sql, query_fp) = if let Some(fp) = expected_fp {
+            (
+                format!(
+                    "SELECT {} FROM workspace_cache WHERE id = 1 AND workspace_fp = ?1;",
+                    cols.join(", ")
+                ),
+                Some(fp),
+            )
+        } else {
+            (
+                format!(
+                    "SELECT {} FROM workspace_cache WHERE id = 1;",
+                    cols.join(", ")
+                ),
+                None,
+            )
+        };
+
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RawWorkspaceRow> {
+            let mut idx = 2usize;
+            let fp: String = row.get(0)?;
+            let core_blob: Vec<u8> = row.get(1)?;
+            let refs_blob = if slices.refs {
+                let v: Vec<u8> = row.get(idx)?;
+                idx += 1;
+                Some(v)
+            } else {
+                None
+            };
+            let params_blob = if slices.parameters {
+                let v: Vec<u8> = row.get(idx)?;
+                idx += 1;
+                Some(v)
+            } else {
+                None
+            };
+            let calls_blob = if slices.call_sites {
+                let v: Vec<u8> = row.get(idx)?;
+                Some(v)
+            } else {
+                None
+            };
+            Ok(RawWorkspaceRow {
+                fp,
+                core_blob,
+                refs_blob,
+                params_blob,
+                calls_blob,
+            })
+        };
+
+        let row_res = if let Some(fp) = query_fp {
+            self.conn.query_row(&sql, [fp], map_row)
+        } else {
+            self.conn.query_row(&sql, [], map_row)
+        };
+
+        let Ok(raw) = row_res else {
+            return Ok(None);
+        };
+
+        let (core_res, (refs_res, (params_res, calls_res))) = rayon::join(
+            || decode_core_blob(&raw.core_blob),
+            || {
+                rayon::join(
+                    || raw.refs_blob.as_deref().map(decode_refs_blob).transpose(),
+                    || {
+                        rayon::join(
+                            || {
+                                raw.params_blob
+                                    .as_deref()
+                                    .map(decode_parameters_blob)
+                                    .transpose()
+                            },
+                            || {
+                                raw.calls_blob
+                                    .as_deref()
+                                    .map(decode_call_sites_blob)
+                                    .transpose()
+                            },
+                        )
+                    },
+                )
+            },
+        );
+
+        let mut ws = core_res?;
+        if let Some(r) = refs_res? {
+            ws.refs = r;
+        }
+        if let Some(p) = params_res? {
+            ws.parameters = p;
+        }
+        if let Some(c) = calls_res? {
+            ws.call_sites = c;
+        }
+        Ok(Some((raw.fp, ws)))
+    }
+
+    /// Borrow the currently indexed workspace, loading all slices from `workspace_cache` if needed.
+    pub fn workspace_or_load(&mut self) -> Result<&ResolvedWorkspace, PywardError> {
+        self.workspace_or_load_slices(WorkspaceSlices::ALL)
+    }
+
+    /// Borrow the currently indexed workspace, lazily loading only the requested slices.
+    pub fn workspace_or_load_slices(
+        &mut self,
+        needed: WorkspaceSlices,
+    ) -> Result<&ResolvedWorkspace, PywardError> {
+        if self.workspace.is_none() {
+            if let Some((fp, ws)) = self.try_load_workspace_from_cache(None, needed)? {
+                let sqlite_fp: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT value FROM meta WHERE key = 'sqlite_workspace_fp';",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .ok();
+                self.sqlite_facts_stale = sqlite_fp.as_deref() != Some(fp.as_str());
+                if !self.sqlite_facts_stale {
+                    self.entrypoints = self.load_entrypoints_from_sqlite()?;
+                    self.sqlite_entrypoints_stale = false;
+                }
+                self.workspace = Some(ws);
+                self.loaded_slices = needed;
+                self.workspace_fp = Some(fp);
+            }
+        } else {
+            self.load_missing_slices(needed)?;
         }
         self.workspace.as_ref().ok_or_else(|| {
             PywardError::SqlQuery("Workspace not indexed; call FactStore::index first.".to_owned())
@@ -367,6 +970,10 @@ impl FactStore {
     /// Materialize the Schema v2 fact tables and entrypoints into SQLite if stale.
     pub fn ensure_sqlite_materialized(&mut self) -> Result<(), PywardError> {
         if self.sqlite_facts_stale {
+            if self.workspace.is_none() {
+                return Ok(());
+            }
+            self.load_missing_slices(WorkspaceSlices::ALL)?;
             let Some(workspace) = self.workspace.as_ref() else {
                 return Ok(());
             };
@@ -677,6 +1284,11 @@ impl FactStore {
 
         let workspace_fp = compute_workspace_fingerprint(&fp_entries);
         let warm_unchanged = !opts.force && cache_misses == 0 && deleted_paths.is_empty();
+        let effective_slices = if opts.compute_stats || opts.materialize_sqlite {
+            WorkspaceSlices::ALL
+        } else {
+            opts.load_slices
+        };
 
         if warm_unchanged {
             if !deleted_error_paths.is_empty() && !self.is_in_memory() {
@@ -691,13 +1303,11 @@ impl FactStore {
             }
             let mut loaded_from_disk = false;
             if self.workspace.is_none() || self.workspace_fp.as_deref() != Some(&workspace_fp) {
-                if let Ok(blob) = self.conn.query_row(
-                    "SELECT workspace_blob FROM workspace_cache WHERE id = 1 AND workspace_fp = ?1;",
-                    [&workspace_fp],
-                    |row| row.get::<_, Vec<u8>>(0),
-                ) && let Ok(ws) = postcard::from_bytes::<ResolvedWorkspace>(&blob)
+                if let Ok(Some((_, ws))) =
+                    self.try_load_workspace_from_cache(Some(&workspace_fp), effective_slices)
                 {
                     self.workspace = Some(ws);
+                    self.loaded_slices = effective_slices;
                     self.workspace_fp = Some(workspace_fp.clone());
                     loaded_from_disk = true;
                 } else {
@@ -711,16 +1321,27 @@ impl FactStore {
                     let raw_modules = self.load_cached_raw_modules(&hit_paths, &scanned)?;
                     let ws = resolve_workspace(&raw_modules);
                     if !self.is_in_memory() {
-                        let ws_blob = postcard::to_allocvec(&ws)?;
+                        let ws_blobs = encode_workspace_blobs(&ws)?;
                         self.conn.execute(
-                            "INSERT OR REPLACE INTO workspace_cache(id, workspace_fp, workspace_blob) VALUES (1, ?1, ?2);",
-                            params![workspace_fp, ws_blob],
+                            "INSERT OR REPLACE INTO workspace_cache(\
+                                id, workspace_fp, core_blob, refs_blob, parameters_blob, call_sites_blob\
+                             ) VALUES (1, ?1, ?2, ?3, ?4, ?5);",
+                            params![
+                                workspace_fp,
+                                ws_blobs.core,
+                                ws_blobs.refs,
+                                ws_blobs.parameters,
+                                ws_blobs.call_sites,
+                            ],
                         )?;
                     }
                     self.workspace = Some(ws);
+                    self.loaded_slices = WorkspaceSlices::ALL;
                     self.workspace_fp = Some(workspace_fp.clone());
                     self.entrypoints.clear();
                 }
+            } else {
+                self.load_missing_slices(effective_slices)?;
             }
 
             let sqlite_fp: Option<String> = self
@@ -766,7 +1387,7 @@ impl FactStore {
                                 format!("{}: {err}", module.file_path),
                             )
                         })?;
-                        let blob = postcard::to_allocvec(&facts).map_err(|err| {
+                        let blob = encode_raw_module(&facts).map_err(|err| {
                             (
                                 module.file_path.clone(),
                                 content_hash.clone(),
@@ -806,7 +1427,7 @@ impl FactStore {
                                 module.file_path
                             ))
                         })?;
-                        let facts = postcard::from_bytes::<RawModuleFacts>(bytes)?;
+                        let facts = decode_raw_module(bytes)?;
                         Ok(Some(facts))
                     }
                     _ => Ok(None),
@@ -898,10 +1519,10 @@ impl FactStore {
                 !opts.force && existing_sqlite_fp.as_deref() == Some(actual_workspace_fp.as_str());
 
             let workspace = resolve_workspace(&raw_modules);
-            let ws_blob = if self.is_in_memory() || ws_fp_unchanged {
+            let ws_blobs = if self.is_in_memory() || ws_fp_unchanged {
                 None
             } else {
-                Some(postcard::to_allocvec(&workspace)?)
+                Some(encode_workspace_blobs(&workspace)?)
             };
 
             {
@@ -912,15 +1533,14 @@ impl FactStore {
                     &deleted_paths,
                     &updated_parse_errors,
                     &deleted_error_paths,
-                    ws_blob
-                        .as_deref()
-                        .map(|b| (actual_workspace_fp.as_str(), b)),
+                    ws_blobs.as_ref().map(|b| (actual_workspace_fp.as_str(), b)),
                     !sqlite_already_synced,
                 )?;
                 tx.commit()?;
             }
 
             self.workspace = Some(workspace);
+            self.loaded_slices = WorkspaceSlices::ALL;
             self.workspace_fp = Some(actual_workspace_fp);
             if sqlite_already_synced {
                 self.sqlite_facts_stale = false;
@@ -1002,7 +1622,7 @@ impl FactStore {
                             module.file_path
                         ))
                     })?;
-                    Ok(Some(postcard::from_bytes::<RawModuleFacts>(bytes)?))
+                    Ok(Some(decode_raw_module(bytes)?))
                 }
                 _ => Ok(None),
             })
@@ -1039,7 +1659,7 @@ fn write_cache_updates(
     deleted_paths: &[String],
     updated_parse_errors: &[ParseErrorWriteRow],
     deleted_error_paths: &[String],
-    workspace_cache: Option<(&str, &[u8])>,
+    workspace_cache: Option<(&str, &WorkspaceCacheBlobs)>,
     invalidate_sqlite: bool,
 ) -> Result<(), PywardError> {
     if !deleted_paths.is_empty() {
@@ -1088,10 +1708,18 @@ fn write_cache_updates(
         }
     }
 
-    if let Some((workspace_fp, workspace_blob)) = workspace_cache {
+    if let Some((workspace_fp, blobs)) = workspace_cache {
         tx.execute(
-            "INSERT OR REPLACE INTO workspace_cache(id, workspace_fp, workspace_blob) VALUES (1, ?1, ?2);",
-            params![workspace_fp, workspace_blob],
+            "INSERT OR REPLACE INTO workspace_cache(\
+                id, workspace_fp, core_blob, refs_blob, parameters_blob, call_sites_blob\
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5);",
+            params![
+                workspace_fp,
+                blobs.core,
+                blobs.refs,
+                blobs.parameters,
+                blobs.call_sites,
+            ],
         )?;
     }
     if invalidate_sqlite {
@@ -1535,5 +2163,247 @@ mod tests {
         assert_eq!(inc.cache_hits, 1);
         assert_eq!(inc.cache_misses, 1);
         assert_eq!(reopened2.workspace().unwrap().modules.len(), 2);
+    }
+
+    #[test]
+    fn migrates_postcard_v1_cache_preserving_schema_v2() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join("mod_a.py"), "def f():\n    return 1\n").unwrap();
+        let db_path = root.join(".pyward/cache.sqlite");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta(key, value) VALUES ('schema_version', '2');
+                 INSERT INTO meta(key, value) VALUES ('cache_format', 'postcard_v1');
+                 CREATE TABLE modules (
+                     id TEXT PRIMARY KEY,
+                     file_path TEXT NOT NULL UNIQUE,
+                     is_package INTEGER NOT NULL,
+                     content_hash TEXT NOT NULL,
+                     has_explicit_all INTEGER NOT NULL DEFAULT 0,
+                     has_dynamic_all INTEGER NOT NULL DEFAULT 0,
+                     has_main_guard INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO modules(id, file_path, is_package, content_hash)
+                 VALUES ('mod_a', 'mod_a.py', 0, 'legacy_hash');
+                 CREATE TABLE file_cache (
+                     file_path TEXT PRIMARY KEY,
+                     content_hash TEXT NOT NULL,
+                     module_id TEXT NOT NULL,
+                     is_package INTEGER NOT NULL,
+                     raw_blob BLOB NOT NULL
+                 );
+                 CREATE TABLE workspace_cache (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     workspace_fp TEXT NOT NULL,
+                     workspace_blob BLOB NOT NULL
+                 );
+                 INSERT INTO workspace_cache(id, workspace_fp, workspace_blob)
+                 VALUES (1, 'old_fp', X'010203');",
+            )
+            .unwrap();
+        }
+
+        let mut store = FactStore::open(db_path.to_str().unwrap()).unwrap();
+        let (_, ver_rows) = store
+            .query("SELECT value FROM meta WHERE key = 'schema_version';")
+            .unwrap();
+        assert_eq!(
+            ver_rows[0][0],
+            serde_json::json!(SCHEMA_VERSION.to_string())
+        );
+        let (_, fmt_rows) = store
+            .query("SELECT value FROM meta WHERE key = 'cache_format';")
+            .unwrap();
+        assert_eq!(fmt_rows[0][0], serde_json::json!(CACHE_FORMAT_VERSION));
+
+        // Existing Schema v2 fact table row must survive the cache_format bump.
+        let (_, mod_rows) = store
+            .query("SELECT id, content_hash FROM modules;")
+            .unwrap();
+        assert_eq!(
+            mod_rows,
+            vec![vec![
+                serde_json::json!("mod_a"),
+                serde_json::json!("legacy_hash")
+            ]]
+        );
+
+        let stats = store.index(root, None, false).unwrap();
+        assert_eq!(stats.cache_misses, 1);
+        let (_, ws_rows) = store
+            .query("SELECT length(core_blob), length(refs_blob), length(parameters_blob), length(call_sites_blob) FROM workspace_cache WHERE id = 1;")
+            .unwrap();
+        assert_eq!(ws_rows.len(), 1);
+        assert!(ws_rows[0].iter().all(|v| v.as_i64().unwrap_or(0) > 0));
+    }
+
+    #[test]
+    fn zstd_blobs_round_trip_and_carry_zstd_magic() {
+        const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("lib.py"),
+            "def add(a: int, b: int = 1, label: str = 'λ') -> int:\n    return a + b\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("app.py"),
+            "import lib\n\ndef run(x: int) -> int:\n    return lib.add(x, label='ok')\n",
+        )
+        .unwrap();
+        let db_path = root.join(".pyward/cache.sqlite");
+        let db_str = db_path.to_str().unwrap();
+
+        let expected = {
+            let mut store = FactStore::open(db_str).unwrap();
+            store
+                .index_with_options(root, None, IndexOptions::in_memory(false))
+                .unwrap();
+            store.workspace().unwrap().clone()
+        };
+
+        let conn = Connection::open(&db_path).unwrap();
+        let mut fc_stmt = conn.prepare("SELECT raw_blob FROM file_cache;").unwrap();
+        let mut fc_rows = fc_stmt.query([]).unwrap();
+        let mut file_count = 0usize;
+        while let Some(row) = fc_rows.next().unwrap() {
+            let blob: Vec<u8> = row.get(0).unwrap();
+            assert!(blob.starts_with(&ZSTD_MAGIC), "file_cache blob not zstd");
+            file_count += 1;
+        }
+        assert_eq!(file_count, 2);
+
+        let (core, refs, params, calls): (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) = conn
+            .query_row(
+                "SELECT core_blob, refs_blob, parameters_blob, call_sites_blob FROM workspace_cache WHERE id = 1;",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        for (name, blob) in [
+            ("core_blob", core),
+            ("refs_blob", refs),
+            ("parameters_blob", params),
+            ("call_sites_blob", calls),
+        ] {
+            assert!(blob.starts_with(&ZSTD_MAGIC), "{name} not zstd");
+        }
+
+        let mut reopened = FactStore::open(db_str).unwrap();
+        reopened
+            .index_with_options(root, None, IndexOptions::in_memory(false))
+            .unwrap();
+        assert_eq!(reopened.workspace().unwrap(), &expected);
+    }
+
+    #[test]
+    fn lazy_slice_loading_skips_unused_slices_and_materializes_all() {
+        use crate::models::WorkspaceSlices;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("svc.py"),
+            "def greet(name: str, formal: bool = False) -> str:\n    return name\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("main.py"),
+            "import svc\n\ndef entry(user: str) -> str:\n    return svc.greet(user, formal=True)\n",
+        )
+        .unwrap();
+        let db_path = root.join(".pyward/cache.sqlite");
+        let db_str = db_path.to_str().unwrap();
+
+        let full_ws = {
+            let mut store = FactStore::open(db_str).unwrap();
+            store
+                .index_with_options(root, None, IndexOptions::in_memory(false))
+                .unwrap();
+            store.workspace().unwrap().clone()
+        };
+        assert!(!full_ws.refs.is_empty());
+        assert!(!full_ws.parameters.is_empty());
+        assert!(!full_ws.call_sites.is_empty());
+
+        let mut lazy = FactStore::open(db_str).unwrap();
+        lazy.index_with_options(
+            root,
+            None,
+            IndexOptions::in_memory(false).with_slices(WorkspaceSlices::NONE),
+        )
+        .unwrap();
+        assert_eq!(lazy.loaded_slices(), WorkspaceSlices::NONE);
+        assert_eq!(lazy.workspace().unwrap().modules, full_ws.modules);
+        assert!(lazy.workspace().unwrap().refs.is_empty());
+        assert!(lazy.workspace().unwrap().parameters.is_empty());
+        assert!(lazy.workspace().unwrap().call_sites.is_empty());
+
+        // Demand only refs; parameters and call_sites must stay unloaded.
+        let refs_only = WorkspaceSlices {
+            refs: true,
+            parameters: false,
+            call_sites: false,
+        };
+        lazy.workspace_or_load_slices(refs_only).unwrap();
+        assert_eq!(lazy.loaded_slices(), refs_only);
+        assert_eq!(lazy.workspace().unwrap().refs, full_ws.refs);
+        assert!(lazy.workspace().unwrap().parameters.is_empty());
+        assert!(lazy.workspace().unwrap().call_sites.is_empty());
+
+        // Materializing SQLite must load remaining slices before writing fact tables.
+        lazy.ensure_sqlite_materialized().unwrap();
+        assert_eq!(lazy.loaded_slices(), WorkspaceSlices::ALL);
+        let counts = lazy.get_table_counts().unwrap();
+        assert_eq!(counts.get("refs").copied(), Some(full_ws.refs.len()));
+        assert_eq!(
+            counts.get("parameters").copied(),
+            Some(full_ws.parameters.len())
+        );
+        assert_eq!(
+            counts.get("call_sites").copied(),
+            Some(full_ws.call_sites.len())
+        );
+    }
+
+    #[test]
+    fn corrupt_workspace_slice_rebuilds_cleanly_from_file_cache() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.py"), "def fn(x: int) -> int:\n    return x\n").unwrap();
+        fs::write(root.join("b.py"), "import a\ny = a.fn(42)\n").unwrap();
+        let db_path = root.join(".pyward/cache.sqlite");
+        let db_str = db_path.to_str().unwrap();
+
+        let expected = {
+            let mut store = FactStore::open(db_str).unwrap();
+            store
+                .index_with_options(root, None, IndexOptions::in_memory(false))
+                .unwrap();
+            store.workspace().unwrap().clone()
+        };
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE workspace_cache SET call_sites_blob = X'DEADBEEF' WHERE id = 1;",
+                [],
+            )
+            .unwrap();
+        }
+
+        let mut recovered = FactStore::open(db_str).unwrap();
+        let stats = recovered
+            .index_with_options(root, None, IndexOptions::in_memory(false))
+            .unwrap();
+        assert_eq!(stats.cache_hits, 2);
+        assert_eq!(stats.cache_misses, 0);
+        assert_eq!(recovered.workspace().unwrap(), &expected);
     }
 }

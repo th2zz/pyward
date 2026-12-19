@@ -7,7 +7,7 @@ use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use pyward_core::diagnostics::{format_json, format_sarif, format_text};
 use pyward_core::diffing::filter_diff_diagnostics_with_excludes;
 use pyward_core::discovery::suggest_source_root_hint;
-use pyward_core::engine::evaluate_rules;
+use pyward_core::engine::{evaluate_rules, required_workspace_slices};
 use pyward_core::entrypoints::populate_entrypoints;
 use pyward_core::error::PywardError;
 use pyward_core::rule_tester::run_rule_tests;
@@ -389,10 +389,13 @@ fn run_check(args: &CheckArgs) -> i32 {
         }
     };
 
+    let required_slices = required_workspace_slices(&loaded_rules);
     let stats = match store.index_with_options(
         &root,
         source_roots_slice,
-        IndexOptions::in_memory(args.rebuild).with_excludes(args.excludes.clone()),
+        IndexOptions::in_memory(args.rebuild)
+            .with_excludes(args.excludes.clone())
+            .with_slices(required_slices),
     ) {
         Ok(stats) => stats,
         Err(exc) => {

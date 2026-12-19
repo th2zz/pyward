@@ -48,6 +48,7 @@ thiserror = "2"
 toml = { version = "1.2", default-features = false, features = ["parse", "serde"] }
 clap = { version = "4", features = ["derive"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
+zstd = { version = "0.14", default-features = false }
 proptest = "1"
 tempfile = "3"
 

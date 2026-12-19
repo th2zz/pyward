@@ -5,7 +5,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::error::PywardError;
-use crate::models::{EntrypointMap, RawSymbol, ResolvedWorkspace};
+use crate::models::{EntrypointMap, RawSymbol, ResolvedWorkspace, WorkspaceSlices};
 use crate::store::FactStore;
 
 /// Built-in framework & project entry-point pack names.
@@ -417,6 +417,15 @@ pub fn detect_entrypoints(
     rows_to_insert
 }
 
+/// Return the heavy workspace slices needed to evaluate the requested entry-point packs.
+pub fn required_slices_for_packs(packs: &[String]) -> WorkspaceSlices {
+    if packs.iter().any(|p| p == "fastapi") {
+        WorkspaceSlices::ALL
+    } else {
+        WorkspaceSlices::NONE
+    }
+}
+
 /// Detect framework and project entry points and update `store` (and SQLite if materialized).
 pub fn populate_entrypoints(
     store: &mut FactStore,
@@ -431,6 +440,11 @@ pub fn populate_entrypoints(
         return Ok(0);
     }
 
-    let detected = detect_entrypoints(store.workspace_or_load()?, root, Some(&requested));
+    let needed = required_slices_for_packs(&requested);
+    let detected = detect_entrypoints(
+        store.workspace_or_load_slices(needed)?,
+        root,
+        Some(&requested),
+    );
     store.update_entrypoints(&requested, detected)
 }

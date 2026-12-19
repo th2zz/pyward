@@ -70,7 +70,7 @@
 - PyPI package (`pyward-rs`) & Trusted Publishing release pipeline (`uvx --from pyward-rs pyward`, `uv tool install pyward-rs`, cross-platform `maturin` wheels + sdist) *(shipped in v0.2.2)*.
 - Real-world 7-repository OSS validation & P0 polish (`v0.3.0`): validated across `43` to `2,943` Python files (`fastapi/full-stack-fastapi-template`, `huggingface/smolagents`, `python-poetry/poetry`, `Netflix/dispatch`, `openai/openai-agents-python`, `dlt-hub/dlt`, `django/django`), adding `parse_error_cache` warm resilience, `--exclude` / `[tool.pyward]`, `uv` workspace & nested `pyproject.toml` auto-discovery, `dead_symbols` module scoping, and `require_contract` `ignore_lazy` *(shipped in v0.3.0)*.
 - Tracked `v0.3.x+` follow-up enhancements on GitHub:
-  - [`#9`](https://github.com/th2zz/pyward/issues/9) Compress `file_cache` / `workspace_cache` blobs with `zstd` and skip unused `call_sites` on Tier 1 runs.
+  - [`#9`](https://github.com/th2zz/pyward/issues/9) Compress `file_cache` / `workspace_cache` blobs with `zstd` and skip unused `call_sites` on Tier 1 runs *(implemented)*.
   - [`#10`](https://github.com/th2zz/pyward/issues/10) Propagate FastAPI `include_router(..., dependencies=...)` router-mount dependencies for `require_contract`.
   - [`#11`](https://github.com/th2zz/pyward/issues/11) Add built-in entrypoint packs for Django, `unittest.TestCase`, CLI frameworks (Click/Typer/Cleo), and custom decorator packs.
   - [`#12`](https://github.com/th2zz/pyward/issues/12) Add `ignore_nested_functions` (`dead_symbols`) and `exclude_through` (`forbid_import_path`).

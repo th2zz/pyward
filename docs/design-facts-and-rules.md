@@ -32,7 +32,7 @@ Modeling code as relational tables follows proven prior art (**CodeQL**, **Glean
 
 ## 2. The Core Fact Tables (SQLite DDL — Schema v2)
 
-In addition to the 10 core fact tables and `entrypoints` below, `.pyward/cache.sqlite` stores internal binary `postcard` and negative parse caches (`file_cache`, `parse_error_cache`, and `workspace_cache`) without bumping Schema v2.
+In addition to the 10 core fact tables and `entrypoints` below, `.pyward/cache.sqlite` stores internal zstd-compressed binary `postcard` and negative parse caches (`file_cache`, `parse_error_cache`, and split string-interned `workspace_cache` blobs `core_blob`/`refs_blob`/`parameters_blob`/`call_sites_blob`, tracked by `meta.cache_format = 'postcard_zstd_v2'`) without bumping Schema v2.
 
 ```sql
 PRAGMA foreign_keys = ON;

@@ -6,7 +6,7 @@ use crate::error::PywardError;
 pub const SCHEMA_VERSION: u32 = 2;
 
 /// Binary cache encoding version stored in `meta.cache_format`.
-pub const CACHE_FORMAT_VERSION: &str = "postcard_v1";
+pub const CACHE_FORMAT_VERSION: &str = "postcard_zstd_v2";
 
 /// The 10 core fact tables plus derived `entrypoints`.
 pub const ALL_FACT_TABLES: [&str; 11] = [
@@ -58,7 +58,7 @@ pub const FACT_INDEX_NAMES: [&str; 12] = [
     "idx_dynamic_module",
 ];
 
-/// Binary `postcard` cache tables for Pass 1 (`file_cache`) and Pass 2 (`workspace_cache`).
+/// Zstd-compressed binary `postcard` cache tables for Pass 1 (`file_cache`) and Pass 2 (`workspace_cache`).
 pub const CACHE_SCHEMA_SQL: &str = r"
 CREATE TABLE IF NOT EXISTS file_cache (
     file_path    TEXT PRIMARY KEY,
@@ -77,9 +77,12 @@ CREATE TABLE IF NOT EXISTS parse_error_cache (
 );
 
 CREATE TABLE IF NOT EXISTS workspace_cache (
-    id             INTEGER PRIMARY KEY CHECK (id = 1),
-    workspace_fp   TEXT NOT NULL,
-    workspace_blob BLOB NOT NULL
+    id              INTEGER PRIMARY KEY CHECK (id = 1),
+    workspace_fp    TEXT NOT NULL,
+    core_blob       BLOB NOT NULL,
+    refs_blob       BLOB NOT NULL,
+    parameters_blob BLOB NOT NULL,
+    call_sites_blob BLOB NOT NULL
 );
 ";
 

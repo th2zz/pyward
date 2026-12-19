@@ -11,7 +11,7 @@ use crate::error::PywardError;
 use crate::globmatch::{fnmatch_case, match_any, match_module, match_symbol};
 use crate::models::{
     EntrypointMap, RawSymbol, ResolvedDecorator, ResolvedInherit, ResolvedParameter, ResolvedRef,
-    ResolvedWorkspace,
+    ResolvedWorkspace, WorkspaceSlices,
 };
 use crate::rules::{
     CallContractConfig, ContractClauseValue, DeadSymbolsConfig, ForbidImportPathConfig,
@@ -1474,6 +1474,46 @@ fn eval_dead_symbols_in_memory<'a>(
     diagnostics
 }
 
+/// Compute the minimum heavy workspace slices required to evaluate a single rule.
+pub fn required_slices_for_rule(rule: &RuleSpec) -> WorkspaceSlices {
+    if rule.query.is_some() {
+        return WorkspaceSlices::ALL;
+    }
+    match rule.config.as_ref() {
+        Some(PresetConfig::ForbidImportPath(_) | PresetConfig::RestrictImport(_)) => {
+            WorkspaceSlices::NONE
+        }
+        Some(PresetConfig::ForbidUsage(cfg)) => WorkspaceSlices {
+            refs: cfg.kinds.iter().any(|k| k != "inherits"),
+            parameters: false,
+            call_sites: false,
+        },
+        Some(PresetConfig::CallContract(_)) => WorkspaceSlices {
+            refs: false,
+            parameters: false,
+            call_sites: true,
+        },
+        Some(PresetConfig::RequireContract(_)) => WorkspaceSlices {
+            refs: true,
+            parameters: true,
+            call_sites: false,
+        },
+        Some(PresetConfig::DeadSymbols(cfg)) => WorkspaceSlices {
+            refs: true,
+            parameters: true,
+            call_sites: cfg.entrypoint_packs.iter().any(|p| p == "fastapi"),
+        },
+        None => WorkspaceSlices::ALL,
+    }
+}
+
+/// Compute the union of heavy workspace slices required to evaluate all `rules`.
+pub fn required_workspace_slices(rules: &[RuleSpec]) -> WorkspaceSlices {
+    rules.iter().fold(WorkspaceSlices::NONE, |acc, r| {
+        acc.union(required_slices_for_rule(r))
+    })
+}
+
 fn eval_dead_symbols(
     store: &mut FactStore,
     root: &Path,
@@ -1492,7 +1532,8 @@ fn eval_dead_symbols(
         }
     }
 
-    let _ = store.workspace_or_load()?;
+    let needed = required_slices_for_rule(rule);
+    let _ = store.workspace_or_load_slices(needed)?;
     let workspace = store.workspace().ok_or_else(|| {
         PywardError::SqlQuery("Workspace not indexed; call FactStore::index first.".to_owned())
     })?;
@@ -1582,7 +1623,8 @@ fn evaluate_rule_with_snippets(
         match cfg {
             PresetConfig::DeadSymbols(c) => eval_dead_symbols(store, root, rule, c)?,
             other => {
-                let workspace = store.workspace_or_load()?;
+                let needed = required_slices_for_rule(rule);
+                let workspace = store.workspace_or_load_slices(needed)?;
                 let idx = EvalIndex::new(workspace);
                 match other {
                     PresetConfig::ForbidImportPath(c) => {
@@ -1626,6 +1668,13 @@ pub fn evaluate_rules(
     root: &Path,
     rules: &[RuleSpec],
 ) -> Result<Vec<Diagnostic>, PywardError> {
+    if rules.is_empty() {
+        return Ok(Vec::new());
+    }
+    let needed = required_workspace_slices(rules);
+    if needed != WorkspaceSlices::NONE && rules.iter().any(|r| r.query.is_none()) {
+        let _ = store.workspace_or_load_slices(needed)?;
+    }
     let mut snippets = SnippetReader::new(root);
     let mut all_diags = Vec::new();
     for rule in rules {
