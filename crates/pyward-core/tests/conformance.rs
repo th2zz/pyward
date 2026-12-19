@@ -7,9 +7,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use pyward_core::diagnostics::{format_json, format_sarif, format_text};
-use pyward_core::engine::evaluate_rules;
+use pyward_core::engine::{evaluate_rules, required_slices_for_rule, required_workspace_slices};
 use pyward_core::entrypoints::populate_entrypoints;
 use pyward_core::extractor::extract_file_facts;
+use pyward_core::models::WorkspaceSlices;
 use pyward_core::rule_tester::run_rule_tests;
 use pyward_core::rules::load_rules;
 use pyward_core::store::{FactStore, IndexOptions};
@@ -1127,4 +1128,189 @@ rules:
         diags[0].primary_location.symbol.as_deref(),
         Some("app.routes:unauthenticated")
     );
+}
+
+#[test]
+fn tier1_rules_load_only_required_workspace_slices() {
+    let dir = TempDir::new().unwrap();
+    let parse_rules = |name: &str, yaml: &str| {
+        let path = dir.path().join(name);
+        fs::write(&path, yaml).unwrap();
+        load_rules(&path, false).unwrap()
+    };
+
+    fs::create_dir_all(dir.path().join("pkg")).unwrap();
+    fs::write(dir.path().join("pkg/__init__.py"), "").unwrap();
+    fs::write(
+        dir.path().join("pkg/a.py"),
+        "def helper(x: int) -> int:\n    return x\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("pkg/b.py"),
+        "import pkg.a\ndef run(v: int) -> int:\n    return pkg.a.helper(v)\n",
+    )
+    .unwrap();
+
+    let import_rules = parse_rules(
+        "r_imports.yaml",
+        r#"
+rules:
+  - id: no-b-to-a
+    kind: forbid_import_path
+    from: ["pkg.b"]
+    to: ["pkg.a"]
+    message: "forbidden"
+  - id: restrict-a
+    kind: restrict_import
+    targets: ["pkg.a"]
+    allow_in: ["pkg.c"]
+    message: "restricted"
+"#,
+    );
+    assert_eq!(
+        required_workspace_slices(&import_rules),
+        WorkspaceSlices::NONE
+    );
+
+    let inherits_rule = parse_rules(
+        "r_inherits.yaml",
+        r#"
+rules:
+  - id: no-sub
+    kind: forbid_usage
+    targets: ["pkg.a:Base"]
+    kinds: ["inherits"]
+    message: "no subclass"
+"#,
+    );
+    assert_eq!(
+        required_slices_for_rule(&inherits_rule[0]),
+        WorkspaceSlices::NONE
+    );
+
+    let call_usage_rule = parse_rules(
+        "r_usage.yaml",
+        r#"
+rules:
+  - id: no-helper-call
+    kind: forbid_usage
+    targets: ["pkg.a:helper"]
+    kinds: ["call"]
+    message: "no call"
+"#,
+    );
+    assert_eq!(
+        required_slices_for_rule(&call_usage_rule[0]),
+        WorkspaceSlices {
+            refs: true,
+            parameters: false,
+            call_sites: false,
+        }
+    );
+
+    let dead_no_fastapi = parse_rules(
+        "r_dead.yaml",
+        r#"
+rules:
+  - id: dead
+    kind: dead_symbols
+    entrypoint_packs: ["pytest"]
+    message: "dead"
+"#,
+    );
+    assert_eq!(
+        required_slices_for_rule(&dead_no_fastapi[0]),
+        WorkspaceSlices {
+            refs: true,
+            parameters: true,
+            call_sites: false,
+        }
+    );
+
+    let dead_with_fastapi = parse_rules(
+        "r_dead_api.yaml",
+        r#"
+rules:
+  - id: dead-api
+    kind: dead_symbols
+    entrypoint_packs: ["fastapi"]
+    message: "dead"
+"#,
+    );
+    assert_eq!(
+        required_slices_for_rule(&dead_with_fastapi[0]),
+        WorkspaceSlices::ALL
+    );
+
+    let contract_rule = parse_rules(
+        "r_contract.yaml",
+        r#"
+rules:
+  - id: cc
+    kind: call_contract
+    targets: ["pkg.a:helper"]
+    forbid_kwargs: ["debug"]
+    message: "no debug"
+"#,
+    );
+    assert_eq!(
+        required_slices_for_rule(&contract_rule[0]),
+        WorkspaceSlices {
+            refs: false,
+            parameters: false,
+            call_sites: true,
+        }
+    );
+
+    let db_path = dir.path().join(".pyward/cache.sqlite");
+    let db_str = db_path.to_str().unwrap();
+    {
+        let mut store = FactStore::open(db_str).unwrap();
+        store
+            .index_with_options(dir.path(), None, IndexOptions::in_memory(false))
+            .unwrap();
+    }
+
+    // Reopen and evaluate import-only rules: no heavy slices should load.
+    let mut store = FactStore::open(db_str).unwrap();
+    let import_slices = required_workspace_slices(&import_rules);
+    store
+        .index_with_options(
+            dir.path(),
+            None,
+            IndexOptions::in_memory(false).with_slices(import_slices),
+        )
+        .unwrap();
+    let import_diags = evaluate_rules(&mut store, dir.path(), &import_rules).unwrap();
+    assert_eq!(import_diags.len(), 2);
+    assert_eq!(store.loaded_slices(), WorkspaceSlices::NONE);
+
+    // Evaluate forbid_usage: loads refs only.
+    let usage_diags = evaluate_rules(&mut store, dir.path(), &call_usage_rule).unwrap();
+    assert_eq!(usage_diags.len(), 1);
+    assert_eq!(
+        store.loaded_slices(),
+        WorkspaceSlices {
+            refs: true,
+            parameters: false,
+            call_sites: false,
+        }
+    );
+
+    // Evaluate dead_symbols (pytest pack only): adds parameters, still skips call_sites.
+    let _dead_diags = evaluate_rules(&mut store, dir.path(), &dead_no_fastapi).unwrap();
+    assert_eq!(
+        store.loaded_slices(),
+        WorkspaceSlices {
+            refs: true,
+            parameters: true,
+            call_sites: false,
+        }
+    );
+
+    // Evaluate call_contract: finally loads call_sites.
+    let cc_diags = evaluate_rules(&mut store, dir.path(), &contract_rule).unwrap();
+    assert_eq!(cc_diags.as_slice(), &[]);
+    assert_eq!(store.loaded_slices(), WorkspaceSlices::ALL);
 }

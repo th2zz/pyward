@@ -5,6 +5,11 @@ All notable changes to `pyward` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **Zstd-Compressed Cache & Selective Lazy Slice Loading ([`schema.rs`](crates/pyward-core/src/schema.rs), [`store.rs`](crates/pyward-core/src/store.rs), [`models.rs`](crates/pyward-core/src/models.rs), [`engine.rs`](crates/pyward-core/src/engine.rs), [`entrypoints.rs`](crates/pyward-core/src/entrypoints.rs), [`main.rs`](crates/pyward-cli/src/main.rs)):** Compressed `file_cache.raw_blob` and `workspace_cache` blobs with `zstd` (level 3), bumped `meta.cache_format` from `postcard_v1` to `postcard_zstd_v2` (dropping only cache tables while preserving Schema v2 fact tables), string-interned `refs`/`parameters`/`call_sites`, and split `workspace_cache` into `core_blob`, `refs_blob`, `parameters_blob`, and `call_sites_blob` so Tier 1 rules skip loading unused heavy slices (`#9`).
+
 ## [0.3.0] - 2026-12-11
 
 ### Added

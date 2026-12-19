@@ -282,6 +282,59 @@ pub struct ResolvedWorkspace {
     pub dynamic_escapes: Vec<RawDynamicEscape>,
 }
 
+/// Optional heavy slices of `ResolvedWorkspace` loaded lazily from `workspace_cache`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WorkspaceSlices {
+    pub refs: bool,
+    pub parameters: bool,
+    pub call_sites: bool,
+}
+
+impl WorkspaceSlices {
+    /// Load only the lightweight core relations (`modules`, `symbols`, `imports`,
+    /// `reexports`, `inherits`, `decorators`, `dynamic_escapes`).
+    pub const NONE: Self = Self {
+        refs: false,
+        parameters: false,
+        call_sites: false,
+    };
+
+    /// Load all relations including `refs`, `parameters`, and `call_sites`.
+    pub const ALL: Self = Self {
+        refs: true,
+        parameters: true,
+        call_sites: true,
+    };
+
+    /// Return the union of `self` and `other`.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self {
+            refs: self.refs || other.refs,
+            parameters: self.parameters || other.parameters,
+            call_sites: self.call_sites || other.call_sites,
+        }
+    }
+
+    /// Return `true` if every slice requested by `needed` is set in `self`.
+    #[must_use]
+    pub const fn contains(self, needed: Self) -> bool {
+        (!needed.refs || self.refs)
+            && (!needed.parameters || self.parameters)
+            && (!needed.call_sites || self.call_sites)
+    }
+
+    /// Return slices enabled in `needed` that are not yet enabled in `self`.
+    #[must_use]
+    pub const fn missing(self, needed: Self) -> Self {
+        Self {
+            refs: needed.refs && !self.refs,
+            parameters: needed.parameters && !self.parameters,
+            call_sites: needed.call_sites && !self.call_sites,
+        }
+    }
+}
+
 /// Summary statistics returned by workspace indexing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndexStats {
