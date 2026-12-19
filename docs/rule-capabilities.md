@@ -93,7 +93,7 @@ Enforces semantic contracts on symbols matching `where:` using `require_any:`, `
   - `has_parameter_annotation` (symbol/expr pattern or list)
   - `has_parameter_default_call` (symbol/expr pattern or list)
   - `has_decorator` (decorator pattern or list)
-  - `has_decorator_kwarg` (kwarg name pattern or list)
+  - `has_decorator_kwarg` (kwarg name pattern or list; also inherits non-empty `dependencies` from FastAPI `APIRouter(dependencies=...)`, `FastAPI(dependencies=...)`, and `include_router(..., dependencies=...)` mounts onto mounted route handlers)
   - `decorator_kwarg_values` (mapping of kwarg -> scalar literal)
   - `require_typed_params` (bool)
   - `require_return_annotation` (bool)

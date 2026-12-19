@@ -1470,6 +1470,54 @@ mod tests {
     }
 
     #[test]
+    fn migrates_postcard_v1_cache_preserving_schema_v2() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join("mod_a.py"), "def f():\n    return 1\n").unwrap();
+        let db_path = root.join(".pyward/cache.sqlite");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta(key, value) VALUES ('schema_version', '2');
+                 INSERT INTO meta(key, value) VALUES ('cache_format', 'postcard_v1');
+                 CREATE TABLE file_cache (
+                     file_path TEXT PRIMARY KEY,
+                     content_hash TEXT NOT NULL,
+                     module_id TEXT NOT NULL,
+                     is_package INTEGER NOT NULL,
+                     raw_blob BLOB NOT NULL
+                 );
+                 INSERT INTO file_cache VALUES ('mod_a.py', 'h', 'mod_a', 0, X'0102');
+                 CREATE TABLE workspace_cache (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     workspace_fp TEXT NOT NULL,
+                     workspace_blob BLOB NOT NULL
+                 );
+                 INSERT INTO workspace_cache VALUES (1, 'fp', X'0102');",
+            )
+            .unwrap();
+        }
+        let mut store = FactStore::open(db_path.to_str().unwrap()).unwrap();
+        let (_, ver_rows) = store
+            .query("SELECT value FROM meta WHERE key = 'schema_version';")
+            .unwrap();
+        assert_eq!(
+            ver_rows[0][0],
+            serde_json::json!(SCHEMA_VERSION.to_string())
+        );
+        let (_, fmt_rows) = store
+            .query("SELECT value FROM meta WHERE key = 'cache_format';")
+            .unwrap();
+        assert_eq!(fmt_rows[0][0], serde_json::json!(CACHE_FORMAT_VERSION));
+
+        let stats = store.index(root, None, false).unwrap();
+        assert_eq!(stats.total_files, 1);
+        assert_eq!(stats.cache_misses, 1);
+    }
+
+    #[test]
     fn lazy_in_memory_mode_skips_sqlite_fact_writes_until_materialized() {
         let dir = TempDir::new().unwrap();
         let root = dir.path();

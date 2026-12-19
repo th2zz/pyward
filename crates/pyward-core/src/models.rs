@@ -63,6 +63,14 @@ pub struct RawDecorator {
     pub col: usize,
     #[serde(default)]
     pub target_expr: Option<String>,
+    #[serde(default)]
+    pub receiver_expr: Option<String>,
+    #[serde(default)]
+    pub receiver_is_local: bool,
+    #[serde(default)]
+    pub has_dependencies: bool,
+    #[serde(default)]
+    pub dependency_exprs: Vec<String>,
 }
 
 /// Pass 1 extracted callable parameter.
@@ -125,6 +133,47 @@ pub struct RawDynamicEscape {
     pub col: usize,
 }
 
+/// Pass 1 extracted FastAPI/APIRouter constructor assignment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawRouterConstructor {
+    pub module_id: String,
+    pub scope_symbol_id: String,
+    pub target_expr: String,
+    pub target_is_local: bool,
+    pub constructor_expr: String,
+    pub constructor_is_local: bool,
+    pub has_dependencies: bool,
+    pub dependency_exprs: Vec<String>,
+    pub line: usize,
+    pub col: usize,
+}
+
+/// Pass 1 extracted simple name/attribute assignment that may alias a router.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawRouterAlias {
+    pub module_id: String,
+    pub scope_symbol_id: String,
+    pub target_expr: String,
+    pub target_is_local: bool,
+    pub source_expr: String,
+    pub source_is_local: bool,
+}
+
+/// Pass 1 extracted `FastAPI` `include_router(...)` mount call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawRouterMount {
+    pub module_id: String,
+    pub scope_symbol_id: String,
+    pub parent_expr: String,
+    pub parent_is_local: bool,
+    pub child_expr: String,
+    pub child_is_local: bool,
+    pub has_dependencies: bool,
+    pub dependency_exprs: Vec<String>,
+    pub line: usize,
+    pub col: usize,
+}
+
 /// Complete Pass 1 extracted facts for a single Python module.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawModuleFacts {
@@ -154,6 +203,12 @@ pub struct RawModuleFacts {
     pub call_sites: Vec<RawCallSite>,
     #[serde(default)]
     pub dynamic_escapes: Vec<RawDynamicEscape>,
+    #[serde(default)]
+    pub router_constructors: Vec<RawRouterConstructor>,
+    #[serde(default)]
+    pub router_aliases: Vec<RawRouterAlias>,
+    #[serde(default)]
+    pub router_mounts: Vec<RawRouterMount>,
 }
 
 /// Pass 2 resolved import edge.
@@ -206,6 +261,12 @@ pub struct ResolvedDecorator {
     pub arg_summary_json: String,
     pub line: usize,
     pub col: usize,
+    #[serde(default)]
+    pub receiver_router_id: Option<String>,
+    #[serde(default)]
+    pub has_dependencies: bool,
+    #[serde(default)]
+    pub dependency_symbol_ids: Vec<String>,
 }
 
 /// Pass 2 resolved callable parameter.
@@ -264,6 +325,15 @@ pub struct ResolvedModule {
     pub has_main_guard: bool,
 }
 
+/// Pass 2 resolved `FastAPI` router/app node with inherited mount dependencies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedRouter {
+    pub router_id: String,
+    pub has_dependencies: bool,
+    pub dependency_symbol_ids: Vec<String>,
+    pub dependency_exprs: Vec<String>,
+}
+
 /// Derived entry-point map keyed by `(symbol_id, pack)` -> `reason`.
 pub type EntrypointMap = BTreeMap<(String, String), String>;
 
@@ -280,6 +350,8 @@ pub struct ResolvedWorkspace {
     pub refs: Vec<ResolvedRef>,
     pub call_sites: Vec<ResolvedCallSite>,
     pub dynamic_escapes: Vec<RawDynamicEscape>,
+    #[serde(default)]
+    pub routers: Vec<ResolvedRouter>,
 }
 
 /// Summary statistics returned by workspace indexing.

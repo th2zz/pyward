@@ -11,7 +11,7 @@ use crate::error::PywardError;
 use crate::globmatch::{fnmatch_case, match_any, match_module, match_symbol};
 use crate::models::{
     EntrypointMap, RawSymbol, ResolvedDecorator, ResolvedInherit, ResolvedParameter, ResolvedRef,
-    ResolvedWorkspace,
+    ResolvedRouter, ResolvedWorkspace,
 };
 use crate::rules::{
     CallContractConfig, ContractClauseValue, DeadSymbolsConfig, ForbidImportPathConfig,
@@ -762,6 +762,22 @@ struct ContractSymbolInfo<'a> {
 type DecoratorWithSummary<'a> = (&'a ResolvedDecorator, Value);
 type CallRefWithFile<'a> = (&'a ResolvedRef, &'a str);
 
+fn is_fastapi_route_attr(attr: &str) -> bool {
+    matches!(
+        attr,
+        "get"
+            | "post"
+            | "put"
+            | "delete"
+            | "patch"
+            | "options"
+            | "head"
+            | "websocket"
+            | "api_route"
+            | "route"
+    )
+}
+
 struct ContractContext<'a> {
     class_children: &'a HashMap<&'a str, Vec<&'a str>>,
     decs_by_sym: &'a HashMap<&'a str, Vec<DecoratorWithSummary<'a>>>,
@@ -769,6 +785,7 @@ struct ContractContext<'a> {
     params_by_sym: &'a HashMap<&'a str, Vec<&'a ResolvedParameter>>,
     calls_by_sym: &'a HashMap<&'a str, Vec<CallRefWithFile<'a>>>,
     imports_by_mod: &'a HashMap<&'a str, Vec<ModImportEdge<'a>>>,
+    routers_by_id: &'a HashMap<&'a str, &'a ResolvedRouter>,
 }
 
 impl<'a> ContractContext<'a> {
@@ -972,11 +989,21 @@ impl<'a> ContractContext<'a> {
             }
             ("has_decorator_kwarg", ContractClauseValue::Patterns(patterns)) => {
                 if let Some(decs) = self.decs_by_sym.get(sym.id) {
-                    for (_, arg_summary) in decs {
+                    for (dec, arg_summary) in decs {
                         if let Some(Value::Object(kw_map)) = arg_summary.get("kwargs")
                             && kw_map
                                 .keys()
                                 .any(|k| patterns.iter().any(|p| fnmatch_case(k, p)))
+                        {
+                            return (true, Vec::new());
+                        }
+                        if patterns.iter().any(|p| fnmatch_case("dependencies", p))
+                            && dec.attr_name.as_deref().is_some_and(is_fastapi_route_attr)
+                            && dec
+                                .receiver_router_id
+                                .as_deref()
+                                .and_then(|rid| self.routers_by_id.get(rid))
+                                .is_some_and(|router| router.has_dependencies)
                         {
                             return (true, Vec::new());
                         }
@@ -1133,6 +1160,13 @@ fn eval_require_contract(
             ));
     }
 
+    let routers_by_id: HashMap<&str, &ResolvedRouter> = idx
+        .workspace
+        .routers
+        .iter()
+        .map(|r| (r.router_id.as_str(), r))
+        .collect();
+
     let ctx = ContractContext {
         class_children: &class_children,
         decs_by_sym: &decs_by_sym,
@@ -1140,6 +1174,7 @@ fn eval_require_contract(
         params_by_sym: &params_by_sym,
         calls_by_sym: &calls_by_sym,
         imports_by_mod: &imports_by_mod,
+        routers_by_id: &routers_by_id,
     };
 
     let mut diagnostics = Vec::new();

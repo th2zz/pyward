@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 use crate::error::PywardError;
 use crate::models::{
     RawCallSite, RawDecorator, RawDynamicEscape, RawImport, RawInherit, RawModuleFacts,
-    RawParameter, RawRef, RawSymbol,
+    RawParameter, RawRef, RawRouterAlias, RawRouterConstructor, RawRouterMount, RawSymbol,
 };
 
 /// Sorted Python 3.12 `dir(builtins)` identifiers ignored for `refs` noise reduction.
@@ -451,6 +451,84 @@ fn summarize_decorator_args(call: &ExprCall) -> String {
         "kwargs": kw_args,
     })
     .to_string()
+}
+
+fn find_kwarg<'a>(call: &'a ExprCall, name: &str) -> Option<&'a Expr> {
+    call.arguments
+        .keywords
+        .iter()
+        .find(|kw| kw.arg.as_deref() == Some(name))
+        .map(|kw| &kw.value)
+}
+
+fn is_non_empty_dependency_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::NoneLiteral(_) => false,
+        Expr::List(l) => !l.elts.is_empty(),
+        Expr::Tuple(t) => !t.elts.is_empty(),
+        Expr::Set(s) => !s.elts.is_empty(),
+        _ => true,
+    }
+}
+
+fn collect_dependency_targets(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::List(l) => {
+            for elt in &l.elts {
+                collect_dependency_targets(elt, out);
+            }
+        }
+        Expr::Tuple(t) => {
+            for elt in &t.elts {
+                collect_dependency_targets(elt, out);
+            }
+        }
+        Expr::Set(s) => {
+            for elt in &s.elts {
+                collect_dependency_targets(elt, out);
+            }
+        }
+        Expr::Starred(s) => collect_dependency_targets(&s.value, out),
+        Expr::Call(call) => {
+            let func_dotted = dotted_name(&call.func);
+            let is_depends_wrapper = func_dotted
+                .as_deref()
+                .and_then(|d| d.rsplit('.').next())
+                .is_some_and(|tail| matches!(tail, "Depends" | "Security"));
+            if is_depends_wrapper {
+                if let Some(first_arg) = call.arguments.args.first() {
+                    collect_dependency_targets(first_arg, out);
+                }
+                if let Some(dep_kw) = find_kwarg(call, "dependency") {
+                    collect_dependency_targets(dep_kw, out);
+                }
+            } else {
+                if let Some(d) = func_dotted {
+                    out.push(d);
+                }
+                for arg in &call.arguments.args {
+                    collect_dependency_targets(arg, out);
+                }
+                for kw in &call.arguments.keywords {
+                    collect_dependency_targets(&kw.value, out);
+                }
+            }
+        }
+        _ => {
+            if let Some(d) = dotted_name(expr) {
+                out.push(d);
+            }
+        }
+    }
+}
+
+fn extract_dependencies_summary(dep_expr: &Expr) -> (bool, Vec<String>) {
+    if !is_non_empty_dependency_expr(dep_expr) {
+        return (false, Vec::new());
+    }
+    let mut targets = Vec::new();
+    collect_dependency_targets(dep_expr, &mut targets);
+    (true, targets)
 }
 
 fn unwrap_primary_annotation_expr(expr: &Expr) -> Option<String> {
@@ -909,6 +987,7 @@ struct FactVisitor<'a> {
     type_checking_depth: usize,
     typing_module_aliases: BTreeSet<String>,
     type_checking_aliases: BTreeSet<String>,
+    fastapi_router_aliases: BTreeSet<String>,
     used_symbol_ids: BTreeSet<String>,
     node_symbol_ids: HashMap<NodeKey, String>,
     symbol_id_counters: HashMap<String, usize>,
@@ -927,6 +1006,15 @@ impl<'a> FactVisitor<'a> {
         typing_module_aliases.insert("typing".to_owned());
         let mut type_checking_aliases = BTreeSet::new();
         type_checking_aliases.insert("TYPE_CHECKING".to_owned());
+        let mut fastapi_router_aliases = BTreeSet::new();
+        for name in [
+            "APIRouter",
+            "FastAPI",
+            "fastapi.APIRouter",
+            "fastapi.FastAPI",
+        ] {
+            fastapi_router_aliases.insert(name.to_owned());
+        }
         let mut used_symbol_ids = BTreeSet::new();
         used_symbol_ids.insert(module_id.to_owned());
 
@@ -949,6 +1037,7 @@ impl<'a> FactVisitor<'a> {
             type_checking_depth: 0,
             typing_module_aliases,
             type_checking_aliases,
+            fastapi_router_aliases,
             used_symbol_ids,
             node_symbol_ids: HashMap::new(),
             symbol_id_counters: HashMap::new(),
@@ -1320,10 +1409,21 @@ impl<'a> FactVisitor<'a> {
         for dec in decorators {
             let dec_expr = &dec.expression;
             let expr_str = unparse_expr(dec_expr);
-            let (is_call, target_node, arg_summary_json) = match dec_expr {
-                Expr::Call(call) => (true, call.func.as_ref(), summarize_decorator_args(call)),
-                other => (false, other, "{}".to_owned()),
-            };
+            let (is_call, target_node, arg_summary_json, has_dependencies, dependency_exprs) =
+                match dec_expr {
+                    Expr::Call(call) => {
+                        let (has_deps, dep_exprs) = find_kwarg(call, "dependencies")
+                            .map_or((false, Vec::new()), extract_dependencies_summary);
+                        (
+                            true,
+                            call.func.as_ref(),
+                            summarize_decorator_args(call),
+                            has_deps,
+                            dep_exprs,
+                        )
+                    }
+                    other => (false, other, "{}".to_owned(), false, Vec::new()),
+                };
             let dotted = dotted_name(target_node);
             let (root_name, attr_name) = if let Some(ref d) = dotted {
                 let mut parts = d.split('.');
@@ -1346,6 +1446,12 @@ impl<'a> FactVisitor<'a> {
                     .to_owned();
                 (root, None)
             };
+            let receiver_expr = dotted
+                .as_deref()
+                .and_then(|d| d.rsplit_once('.').map(|(recv, _)| recv.to_owned()));
+            let receiver_is_local = receiver_expr
+                .as_deref()
+                .is_some_and(|r| self.is_local_var(r.split('.').next().unwrap_or("")));
             let (line, col) = line_col(self.line_index, self.source, dec_expr.range().start());
             self.facts.decorators.push(RawDecorator {
                 target_symbol_id: target_symbol_id.to_owned(),
@@ -1357,8 +1463,71 @@ impl<'a> FactVisitor<'a> {
                 line,
                 col,
                 target_expr: dotted,
+                receiver_expr,
+                receiver_is_local,
+                has_dependencies,
+                dependency_exprs,
             });
             self.visit_expr(dec_expr);
+        }
+    }
+
+    fn record_router_assignment(&mut self, target: &Expr, value: &Expr, line: usize, col: usize) {
+        let Some(target_expr) = dotted_name(target) else {
+            return;
+        };
+        let scope_symbol_id = self.current_scope().symbol_id.clone();
+        let target_root = target_expr.split('.').next().unwrap_or("");
+        let target_is_local = self.is_local_var(target_root);
+
+        match value {
+            Expr::Call(call) => {
+                let Some(ctor_expr) = dotted_name(&call.func) else {
+                    return;
+                };
+                let dep_kw = find_kwarg(call, "dependencies");
+                let is_router_ctor = dep_kw.is_some()
+                    || self.fastapi_router_aliases.contains(&ctor_expr)
+                    || matches!(ctor_expr.rsplit('.').next(), Some("APIRouter" | "FastAPI"));
+                if !is_router_ctor {
+                    return;
+                }
+                let ctor_root = ctor_expr.split('.').next().unwrap_or("");
+                let constructor_is_local = self.is_local_var(ctor_root);
+                let (has_dependencies, dependency_exprs) =
+                    dep_kw.map_or((false, Vec::new()), extract_dependencies_summary);
+                self.facts.router_constructors.push(RawRouterConstructor {
+                    module_id: self.module_id.to_owned(),
+                    scope_symbol_id,
+                    target_expr,
+                    target_is_local,
+                    constructor_expr: ctor_expr,
+                    constructor_is_local,
+                    has_dependencies,
+                    dependency_exprs,
+                    line,
+                    col,
+                });
+            }
+            Expr::Name(_) | Expr::Attribute(_) if matches!(target, Expr::Name(_)) => {
+                let Some(source_expr) = dotted_name(value) else {
+                    return;
+                };
+                if source_expr == target_expr {
+                    return;
+                }
+                let source_root = source_expr.split('.').next().unwrap_or("");
+                let source_is_local = self.is_local_var(source_root);
+                self.facts.router_aliases.push(RawRouterAlias {
+                    module_id: self.module_id.to_owned(),
+                    scope_symbol_id,
+                    target_expr,
+                    target_is_local,
+                    source_expr,
+                    source_is_local,
+                });
+            }
+            _ => {}
         }
     }
 
@@ -1695,6 +1864,14 @@ impl<'a> Visitor<'a> for FactVisitor<'a> {
                     );
                     if alias_name == "typing" {
                         self.typing_module_aliases.insert(bound.clone());
+                    } else if matches!(
+                        alias_name,
+                        "fastapi" | "fastapi.routing" | "fastapi.applications"
+                    ) {
+                        self.fastapi_router_aliases
+                            .insert(format!("{bound}.APIRouter"));
+                        self.fastapi_router_aliases
+                            .insert(format!("{bound}.FastAPI"));
                     }
                     let is_redundant = alias
                         .asname
@@ -1760,6 +1937,10 @@ impl<'a> Visitor<'a> for FactVisitor<'a> {
                         .map_or_else(|| alias_name.to_owned(), std::string::ToString::to_string);
                     if target_mod == "typing" && alias_name == "TYPE_CHECKING" {
                         self.type_checking_aliases.insert(bound.clone());
+                    } else if (target_mod == "fastapi" || target_mod.starts_with("fastapi."))
+                        && matches!(alias_name, "APIRouter" | "FastAPI")
+                    {
+                        self.fastapi_router_aliases.insert(bound.clone());
                     }
                     let is_redundant = alias
                         .asname
@@ -1783,6 +1964,8 @@ impl<'a> Visitor<'a> for FactVisitor<'a> {
             Stmt::ClassDef(cls) => self.visit_class_def(cls),
             Stmt::FunctionDef(fn_def) => self.visit_function_def(fn_def),
             Stmt::Assign(assign) => {
+                let (assign_line, assign_col) =
+                    line_col(self.line_index, self.source, assign.range.start());
                 if self.is_top_level_scope() {
                     let (end_line, end_col) =
                         line_col(self.line_index, self.source, assign.range.end());
@@ -1821,6 +2004,9 @@ impl<'a> Visitor<'a> for FactVisitor<'a> {
                         }
                     }
                 }
+                for target in &assign.targets {
+                    self.record_router_assignment(target, &assign.value, assign_line, assign_col);
+                }
                 self.visit_expr(&assign.value);
                 for target in &assign.targets {
                     if !matches!(target, Expr::Name(_)) {
@@ -1829,6 +2015,8 @@ impl<'a> Visitor<'a> for FactVisitor<'a> {
                 }
             }
             Stmt::AnnAssign(ann_assign) => {
+                let (assign_line, assign_col) =
+                    line_col(self.line_index, self.source, ann_assign.range.start());
                 if self.is_top_level_scope()
                     && let Expr::Name(name_node) = ann_assign.target.as_ref()
                 {
@@ -1863,6 +2051,7 @@ impl<'a> Visitor<'a> for FactVisitor<'a> {
                 }
                 self.visit_annotation_expr(Some(&ann_assign.annotation));
                 if let Some(val) = &ann_assign.value {
+                    self.record_router_assignment(&ann_assign.target, val, assign_line, assign_col);
                     self.visit_expr(val);
                 }
                 if !matches!(ann_assign.target.as_ref(), Expr::Name(_)) {
@@ -1905,7 +2094,7 @@ impl<'a> Visitor<'a> for FactVisitor<'a> {
 
                 self.facts.call_sites.push(RawCallSite {
                     from_module_id: self.module_id.to_owned(),
-                    from_symbol_id,
+                    from_symbol_id: from_symbol_id.clone(),
                     raw_expr: raw_call_expr,
                     arg_count: call.arguments.args.len() + call.arguments.keywords.len(),
                     pos_args_json: Value::Array(pos_args).to_string(),
@@ -1917,6 +2106,37 @@ impl<'a> Visitor<'a> for FactVisitor<'a> {
                     target_expr,
                     is_local_root,
                 });
+
+                if let Expr::Attribute(attr) = call.func.as_ref()
+                    && attr.attr.as_str() == "include_router"
+                    && let Some(parent_expr) = dotted_name(&attr.value)
+                {
+                    let child_arg = call
+                        .arguments
+                        .args
+                        .first()
+                        .or_else(|| find_kwarg(call, "router"));
+                    if let Some(child_expr) = child_arg.and_then(dotted_name) {
+                        let parent_is_local =
+                            self.is_local_var(parent_expr.split('.').next().unwrap_or(""));
+                        let child_is_local =
+                            self.is_local_var(child_expr.split('.').next().unwrap_or(""));
+                        let (has_dependencies, dependency_exprs) = find_kwarg(call, "dependencies")
+                            .map_or((false, Vec::new()), extract_dependencies_summary);
+                        self.facts.router_mounts.push(RawRouterMount {
+                            module_id: self.module_id.to_owned(),
+                            scope_symbol_id: from_symbol_id,
+                            parent_expr,
+                            parent_is_local,
+                            child_expr,
+                            child_is_local,
+                            has_dependencies,
+                            dependency_exprs,
+                            line,
+                            col,
+                        });
+                    }
+                }
 
                 for arg in &call.arguments.args {
                     self.visit_expr(arg);
@@ -2033,6 +2253,9 @@ pub fn extract_file_facts(
         refs: Vec::new(),
         call_sites: Vec::new(),
         dynamic_escapes: Vec::new(),
+        router_constructors: Vec::new(),
+        router_aliases: Vec::new(),
+        router_mounts: Vec::new(),
     };
 
     let mod_name = module_id.rsplit('.').next().unwrap_or(module_id);

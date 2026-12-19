@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use crate::models::{
     RawDynamicEscape, RawImport, RawModuleFacts, RawSymbol, ResolvedCallSite, ResolvedDecorator,
     ResolvedImport, ResolvedInherit, ResolvedModule, ResolvedParameter, ResolvedReexport,
-    ResolvedRef, ResolvedWorkspace,
+    ResolvedRef, ResolvedRouter, ResolvedWorkspace,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -351,6 +351,82 @@ impl<'a> WorkspaceIndex<'a> {
             if is_internal { "resolved" } else { "external" },
         )
     }
+
+    fn resolve_router_id(
+        &self,
+        module_id: &str,
+        scope_id: &str,
+        expr: &str,
+        is_local: bool,
+        known_local_routers: &BTreeSet<String>,
+    ) -> String {
+        if is_local {
+            let mut cur = Some(scope_id);
+            while let Some(sid) = cur {
+                let cand = format!("{sid}::{expr}");
+                if known_local_routers.contains(&cand) {
+                    return cand;
+                }
+                cur = self
+                    .symbol_by_id
+                    .get(sid)
+                    .and_then(|sym| sym.parent_symbol_id.as_deref());
+            }
+            return format!("{scope_id}::{expr}");
+        }
+        let (resolved_opt, status) = self.resolve_dotted(module_id, scope_id, Some(expr), false);
+        if matches!(status, "resolved" | "external")
+            && let Some(sym_id) = resolved_opt
+        {
+            return sym_id;
+        }
+        format!("{module_id}::{expr}")
+    }
+}
+
+#[derive(Default)]
+struct RouterAccum {
+    has_dependencies: bool,
+    dependency_symbol_ids: BTreeSet<String>,
+    dependency_exprs: BTreeSet<String>,
+}
+
+fn canonicalize_router(mut id: String, aliases: &HashMap<String, String>) -> String {
+    let mut visited = BTreeSet::new();
+    while visited.insert(id.clone())
+        && let Some(next) = aliases.get(&id)
+    {
+        id.clone_from(next);
+    }
+    id
+}
+
+fn resolve_dependency_exprs(
+    index: &WorkspaceIndex<'_>,
+    module_id: &str,
+    scope_id: &str,
+    exprs: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let mut sym_ids = Vec::new();
+    let mut raw_exprs = Vec::new();
+    for expr in exprs {
+        let (resolved_opt, status) = index.resolve_dotted(module_id, scope_id, Some(expr), false);
+        if matches!(status, "resolved" | "external")
+            && let Some(sym_id) = resolved_opt
+        {
+            sym_ids.push(sym_id);
+        } else if scope_id != module_id {
+            let nested_cand = format!("{scope_id}.{expr}");
+            if index.symbol_by_id.contains_key(nested_cand.as_str()) {
+                sym_ids.push(nested_cand);
+            } else {
+                raw_exprs.push(expr.clone());
+            }
+        } else {
+            raw_exprs.push(expr.clone());
+        }
+    }
+    (sym_ids, raw_exprs)
 }
 
 fn make_binding(imp: &RawImport, internal_module_ids: &BTreeSet<&str>) -> Binding {
@@ -582,7 +658,180 @@ pub fn resolve_workspace(raw_modules: &[RawModuleFacts]) -> ResolvedWorkspace {
     }
     index.class_bases = class_bases_tmp.into_iter().collect();
 
-    // Pass 2b: resolve decorators, parameters, refs, and call sites.
+    // Pass 2b: resolve router constructors, aliases, and include_router mount edges.
+    let mut known_local_routers: BTreeSet<String> = BTreeSet::new();
+    let mut ctor_router_ids: BTreeSet<String> = BTreeSet::new();
+    for mod_facts in raw_modules {
+        for ctor in &mod_facts.router_constructors {
+            if ctor.target_is_local {
+                known_local_routers
+                    .insert(format!("{}::{}", ctor.scope_symbol_id, ctor.target_expr));
+            }
+        }
+        for mnt in &mod_facts.router_mounts {
+            if mnt.parent_is_local {
+                known_local_routers.insert(format!("{}::{}", mnt.scope_symbol_id, mnt.parent_expr));
+            }
+            if mnt.child_is_local {
+                known_local_routers.insert(format!("{}::{}", mnt.scope_symbol_id, mnt.child_expr));
+            }
+        }
+    }
+    for mod_facts in raw_modules {
+        for ctor in &mod_facts.router_constructors {
+            let rid = index.resolve_router_id(
+                &ctor.module_id,
+                &ctor.scope_symbol_id,
+                &ctor.target_expr,
+                ctor.target_is_local,
+                &known_local_routers,
+            );
+            ctor_router_ids.insert(rid);
+        }
+    }
+
+    let mut router_aliases: HashMap<String, String> = HashMap::new();
+    for mod_facts in raw_modules {
+        for al in &mod_facts.router_aliases {
+            let alias_id = index.resolve_router_id(
+                &al.module_id,
+                &al.scope_symbol_id,
+                &al.target_expr,
+                al.target_is_local,
+                &known_local_routers,
+            );
+            if ctor_router_ids.contains(&alias_id) {
+                continue;
+            }
+            let source_id = index.resolve_router_id(
+                &al.module_id,
+                &al.scope_symbol_id,
+                &al.source_expr,
+                al.source_is_local,
+                &known_local_routers,
+            );
+            if alias_id != source_id {
+                router_aliases.insert(alias_id, source_id);
+            }
+        }
+    }
+
+    let mut router_states: BTreeMap<String, RouterAccum> = BTreeMap::new();
+    for mod_facts in raw_modules {
+        for ctor in &mod_facts.router_constructors {
+            let raw_rid = index.resolve_router_id(
+                &ctor.module_id,
+                &ctor.scope_symbol_id,
+                &ctor.target_expr,
+                ctor.target_is_local,
+                &known_local_routers,
+            );
+            let rid = canonicalize_router(raw_rid, &router_aliases);
+            let (dep_syms, dep_raw) = resolve_dependency_exprs(
+                &index,
+                &ctor.module_id,
+                &ctor.scope_symbol_id,
+                &ctor.dependency_exprs,
+            );
+            let entry = router_states.entry(rid).or_default();
+            if ctor.has_dependencies {
+                entry.has_dependencies = true;
+            }
+            entry.dependency_symbol_ids.extend(dep_syms);
+            entry.dependency_exprs.extend(dep_raw);
+        }
+    }
+
+    let mut mount_edges: Vec<(String, String)> = Vec::new();
+    for mod_facts in raw_modules {
+        for mnt in &mod_facts.router_mounts {
+            let parent_id = canonicalize_router(
+                index.resolve_router_id(
+                    &mnt.module_id,
+                    &mnt.scope_symbol_id,
+                    &mnt.parent_expr,
+                    mnt.parent_is_local,
+                    &known_local_routers,
+                ),
+                &router_aliases,
+            );
+            let child_id = canonicalize_router(
+                index.resolve_router_id(
+                    &mnt.module_id,
+                    &mnt.scope_symbol_id,
+                    &mnt.child_expr,
+                    mnt.child_is_local,
+                    &known_local_routers,
+                ),
+                &router_aliases,
+            );
+            let (dep_syms, dep_raw) = resolve_dependency_exprs(
+                &index,
+                &mnt.module_id,
+                &mnt.scope_symbol_id,
+                &mnt.dependency_exprs,
+            );
+            router_states.entry(parent_id.clone()).or_default();
+            let child_entry = router_states.entry(child_id.clone()).or_default();
+            if mnt.has_dependencies {
+                child_entry.has_dependencies = true;
+            }
+            child_entry.dependency_symbol_ids.extend(dep_syms);
+            child_entry.dependency_exprs.extend(dep_raw);
+            if parent_id != child_id {
+                mount_edges.push((parent_id, child_id));
+            }
+        }
+    }
+
+    loop {
+        let mut changed = false;
+        for (parent_id, child_id) in &mount_edges {
+            let (p_has, p_syms, p_exprs) = {
+                let p = &router_states[parent_id];
+                (
+                    p.has_dependencies,
+                    p.dependency_symbol_ids.clone(),
+                    p.dependency_exprs.clone(),
+                )
+            };
+            if !p_has && p_syms.is_empty() && p_exprs.is_empty() {
+                continue;
+            }
+            let child = router_states
+                .get_mut(child_id)
+                .expect("invariant: child router inserted before propagation");
+            if p_has && !child.has_dependencies {
+                child.has_dependencies = true;
+                changed = true;
+            }
+            for s in p_syms {
+                if child.dependency_symbol_ids.insert(s) {
+                    changed = true;
+                }
+            }
+            for e in p_exprs {
+                if child.dependency_exprs.insert(e) {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let resolved_routers: Vec<ResolvedRouter> = router_states
+        .iter()
+        .map(|(router_id, state)| ResolvedRouter {
+            router_id: router_id.clone(),
+            has_dependencies: state.has_dependencies,
+            dependency_symbol_ids: state.dependency_symbol_ids.iter().cloned().collect(),
+            dependency_exprs: state.dependency_exprs.iter().cloned().collect(),
+        })
+        .collect();
+
+    // Pass 2c: resolve decorators, parameters, refs, and call sites.
     let mut resolved_decorators = Vec::new();
     let mut resolved_parameters = Vec::new();
     let mut resolved_refs = Vec::new();
@@ -601,6 +850,23 @@ pub fn resolve_workspace(raw_modules: &[RawModuleFacts]) -> ResolvedWorkspace {
                 dec.target_expr.as_deref(),
                 false,
             );
+            let receiver_router_id = dec.receiver_expr.as_deref().and_then(|recv_expr| {
+                let raw_id = index.resolve_router_id(
+                    &mod_facts.module_id,
+                    eval_scope,
+                    recv_expr,
+                    dec.receiver_is_local,
+                    &known_local_routers,
+                );
+                let canon = canonicalize_router(raw_id, &router_aliases);
+                router_states.contains_key(&canon).then_some(canon)
+            });
+            let (dependency_symbol_ids, _) = resolve_dependency_exprs(
+                &index,
+                &mod_facts.module_id,
+                eval_scope,
+                &dec.dependency_exprs,
+            );
             resolved_decorators.push(ResolvedDecorator {
                 target_symbol_id: dec.target_symbol_id.clone(),
                 decorator_expr: dec.decorator_expr.clone(),
@@ -615,6 +881,9 @@ pub fn resolve_workspace(raw_modules: &[RawModuleFacts]) -> ResolvedWorkspace {
                 arg_summary_json: dec.arg_summary_json.clone(),
                 line: dec.line,
                 col: dec.col,
+                receiver_router_id,
+                has_dependencies: dec.has_dependencies,
+                dependency_symbol_ids,
             });
         }
 
@@ -724,5 +993,6 @@ pub fn resolve_workspace(raw_modules: &[RawModuleFacts]) -> ResolvedWorkspace {
         refs: resolved_refs,
         call_sites: resolved_call_sites,
         dynamic_escapes: all_dynamic_escapes,
+        routers: resolved_routers,
     }
 }
