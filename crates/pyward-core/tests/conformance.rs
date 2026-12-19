@@ -1128,3 +1128,354 @@ rules:
         Some("app.routes:unauthenticated")
     );
 }
+
+#[test]
+fn fastapi_router_constructor_and_include_router_propagate_dependencies() {
+    let dir = TempDir::new().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("app/__init__.py", ""),
+            (
+                "app/auth.py",
+                r"
+class CurrentUser:
+    pass
+
+def get_current_user():
+    return CurrentUser()
+
+def get_admin_user():
+    return CurrentUser()
+",
+            ),
+            (
+                "app/org/__init__.py",
+                "from app.org.views import router as org_router\n",
+            ),
+            (
+                "app/org/views.py",
+                r#"
+from fastapi import APIRouter
+
+router = APIRouter()
+
+@router.post("/orgs")
+def create_org():
+    return {}
+
+@router.patch("/orgs/{org_id}")
+def update_org():
+    return {}
+"#,
+            ),
+            (
+                "app/direct_auth.py",
+                r#"
+from fastapi import APIRouter, Depends
+from app.auth import get_current_user
+
+auth_router = APIRouter(dependencies=[Depends(get_current_user)])
+empty_router = APIRouter(dependencies=[])
+none_router = APIRouter(dependencies=None)
+
+@auth_router.post("/secret")
+def create_secret():
+    return {}
+
+@empty_router.post("/empty")
+def create_empty():
+    return {}
+
+@none_router.delete("/none")
+def delete_none():
+    return {}
+"#,
+            ),
+            (
+                "app/public.py",
+                r#"
+from fastapi import APIRouter
+
+public_router = APIRouter()
+
+@public_router.post("/signup")
+def signup():
+    return {}
+"#,
+            ),
+            (
+                "app/kwarg_mount.py",
+                r#"
+from fastapi import APIRouter
+
+kw_router = APIRouter()
+
+@kw_router.put("/settings")
+def update_settings():
+    return {}
+"#,
+            ),
+            (
+                "app/app_root.py",
+                r#"
+from fastapi import FastAPI, Depends
+from app.auth import get_admin_user
+
+child_under_app = APIRouter()
+
+@child_under_app.delete("/records/{id}")
+def delete_record():
+    return {}
+
+app = FastAPI(dependencies=[Depends(get_admin_user)])
+app.include_router(child_under_app)
+
+@app.post("/root-action")
+def root_action():
+    return {}
+"#,
+            ),
+            (
+                "app/local_factory.py",
+                r#"
+from fastapi import APIRouter, FastAPI, Depends
+from app.auth import get_current_user
+
+router = APIRouter()
+
+@router.post("/module-unauth")
+def module_unauth():
+    return {}
+
+def create_app():
+    local_app = FastAPI()
+    router = APIRouter()
+
+    @router.post("/local-auth")
+    def local_auth():
+        return {}
+
+    local_app.include_router(router, dependencies=[Depends(get_current_user)])
+    return local_app
+"#,
+            ),
+            (
+                "app/api.py",
+                r"
+from fastapi import APIRouter, Depends
+from app.auth import get_current_user
+from app.org import org_router
+from app.public import public_router
+from app.kwarg_mount import kw_router
+
+api_router = APIRouter()
+authenticated_organization_api_router = APIRouter()
+authenticated_organization_api_router.include_router(org_router)
+
+api_router.include_router(
+    authenticated_organization_api_router,
+    dependencies=[Depends(get_current_user)],
+)
+api_router.include_router(router=kw_router, dependencies=[Depends(get_current_user)])
+api_router.include_router(public_router)
+",
+            ),
+            (
+                "rules.yaml",
+                r"
+rules:
+  - id: mutating-routes-auth
+    kind: require_contract
+    where:
+      decorated_with:
+        - '*router.post'
+        - '*router.put'
+        - '*router.patch'
+        - '*router.delete'
+        - 'app.post'
+    require_any:
+      has_parameter_annotation: ['CurrentUser', 'app.auth:CurrentUser']
+      has_decorator_kwarg: ['dependencies']
+    message: Mutating route needs auth.
+",
+            ),
+        ],
+    );
+
+    let rules = load_rules(&dir.path().join("rules.yaml"), false).unwrap();
+    let mut store = FactStore::open(":memory:").unwrap();
+    store
+        .index_with_options(dir.path(), None, IndexOptions::in_memory(false))
+        .unwrap();
+    let diags = evaluate_rules(&mut store, dir.path(), &rules).unwrap();
+
+    let mut flagged: Vec<&str> = diags
+        .iter()
+        .filter_map(|d| d.primary_location.symbol.as_deref())
+        .collect();
+    flagged.sort_unstable();
+    assert_eq!(
+        flagged,
+        vec![
+            "app.direct_auth:create_empty",
+            "app.direct_auth:delete_none",
+            "app.local_factory:module_unauth",
+            "app.public:signup",
+        ],
+        "unexpected route auth diagnostics: {diags:?}"
+    );
+}
+
+#[test]
+fn fastapi_router_mount_entrypoints_and_cycles_behave_safely() {
+    let dir = TempDir::new().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("app/__init__.py", ""),
+            (
+                "app/deps.py",
+                r"
+def verify_token():
+    return True
+
+def verify_route_dep():
+    return True
+
+def unused_dep():
+    return False
+",
+            ),
+            (
+                "app/routes.py",
+                r#"
+from fastapi import APIRouter as Router, Depends
+from app.deps import verify_token, verify_route_dep
+
+v1 = Router()
+alias_v1 = v1
+
+@alias_v1.post("/items")
+def create_item():
+    return {}
+
+@v1.get("/items", dependencies=[Depends(verify_route_dep)])
+def list_items():
+    return {}
+
+root = Router()
+root.include_router(v1, dependencies=[Depends(verify_token)])
+
+# Cyclic mount must not hang resolution.
+c1 = Router()
+c2 = Router()
+c1.include_router(c2)
+c2.include_router(c1)
+
+@c1.post("/cycle-unauth")
+def cycle_unauth():
+    return {}
+"#,
+            ),
+            (
+                "rules.yaml",
+                r"
+rules:
+  - id: dead-code
+    kind: dead_symbols
+    entrypoint_packs: [fastapi]
+    include_kinds: [function]
+    message: Unused function.
+  - id: route-auth
+    kind: require_contract
+    where:
+      decorated_with: ['*.post']
+    require_any:
+      has_decorator_kwarg: ['dependencies']
+    message: Route needs auth.
+",
+            ),
+        ],
+    );
+
+    let rules = load_rules(&dir.path().join("rules.yaml"), false).unwrap();
+    let mut store = FactStore::open(":memory:").unwrap();
+    store
+        .index_with_options(dir.path(), None, IndexOptions::in_memory(false))
+        .unwrap();
+    let diags = evaluate_rules(&mut store, dir.path(), &rules).unwrap();
+
+    let dead: Vec<&str> = diags
+        .iter()
+        .filter(|d| d.rule_id == "dead-code")
+        .filter_map(|d| d.primary_location.symbol.as_deref())
+        .collect();
+    assert_eq!(dead, vec!["app.deps:unused_dep"], "dead diags: {diags:?}");
+
+    let auth: Vec<&str> = diags
+        .iter()
+        .filter(|d| d.rule_id == "route-auth")
+        .filter_map(|d| d.primary_location.symbol.as_deref())
+        .collect();
+    assert_eq!(
+        auth,
+        vec!["app.routes:cycle_unauth"],
+        "auth diags: {diags:?}"
+    );
+}
+
+#[test]
+fn fastapi_non_route_decorators_do_not_inherit_router_dependencies() {
+    let dir = TempDir::new().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("app/__init__.py", ""),
+            (
+                "app/main.py",
+                r#"
+from fastapi import FastAPI, Depends
+
+def check_auth():
+    pass
+
+app = FastAPI(dependencies=[Depends(check_auth)])
+
+@app.middleware("http")
+def add_header():
+    return None
+
+@app.post("/ok")
+def post_ok():
+    return {}
+"#,
+            ),
+            (
+                "rules.yaml",
+                r"
+rules:
+  - id: require-deps
+    kind: require_contract
+    where:
+      decorated_with: ['app.middleware', 'app.post']
+    require_all:
+      has_decorator_kwarg: ['dependencies']
+    message: Missing dependencies.
+",
+            ),
+        ],
+    );
+
+    let rules = load_rules(&dir.path().join("rules.yaml"), false).unwrap();
+    let mut store = FactStore::open(":memory:").unwrap();
+    store
+        .index_with_options(dir.path(), None, IndexOptions::in_memory(false))
+        .unwrap();
+    let diags = evaluate_rules(&mut store, dir.path(), &rules).unwrap();
+    assert_eq!(diags.len(), 1, "diags: {diags:?}");
+    assert_eq!(
+        diags[0].primary_location.symbol.as_deref(),
+        Some("app.main:add_header")
+    );
+}

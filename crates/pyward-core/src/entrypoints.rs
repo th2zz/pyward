@@ -135,23 +135,49 @@ pub fn detect_entrypoints(
 
     // 1. FastAPI pack
     if requested_set.contains("fastapi") {
+        let known_routers: BTreeSet<&str> = workspace
+            .routers
+            .iter()
+            .map(|r| r.router_id.as_str())
+            .collect();
         let mut fastapi_roots: BTreeSet<&str> = BTreeSet::new();
-        for &sid in symbols.keys() {
-            if let Some(decs) = decs_by_sym.get(sid) {
-                for &(root_name, attr_name) in decs {
-                    if let Some(attr) = attr_name
-                        && (matches!(root_name, "router" | "app") || root_name.ends_with("_router"))
-                        && is_fastapi_decorator_attr(attr)
-                    {
-                        add_ep(
-                            &mut rows_to_insert,
-                            Some(sid),
-                            "fastapi",
-                            format!("FastAPI decorator @{root_name}.{attr}"),
-                        );
-                        fastapi_roots.insert(sid);
-                    }
+        for dec in &workspace.decorators {
+            let sid = dec.target_symbol_id.as_str();
+            if let Some(attr) = dec.attr_name.as_deref()
+                && is_fastapi_decorator_attr(attr)
+                && (matches!(dec.root_name.as_str(), "router" | "app")
+                    || dec.root_name.ends_with("_router")
+                    || dec
+                        .receiver_router_id
+                        .as_deref()
+                        .is_some_and(|rid| known_routers.contains(rid)))
+            {
+                add_ep(
+                    &mut rows_to_insert,
+                    Some(sid),
+                    "fastapi",
+                    format!("FastAPI decorator @{}.{attr}", dec.root_name),
+                );
+                fastapi_roots.insert(sid);
+                for dep_sym in &dec.dependency_symbol_ids {
+                    add_ep(
+                        &mut rows_to_insert,
+                        Some(dep_sym.as_str()),
+                        "fastapi",
+                        "FastAPI router dependency".to_owned(),
+                    );
                 }
+            }
+        }
+
+        for router in &workspace.routers {
+            for dep_sym in &router.dependency_symbol_ids {
+                add_ep(
+                    &mut rows_to_insert,
+                    Some(dep_sym.as_str()),
+                    "fastapi",
+                    "FastAPI router dependency".to_owned(),
+                );
             }
         }
 

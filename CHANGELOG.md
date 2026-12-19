@@ -5,6 +5,11 @@ All notable changes to `pyward` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **FastAPI Router & `include_router` Dependency Propagation ([`extractor.rs`](crates/pyward-core/src/extractor.rs), [`resolver.rs`](crates/pyward-core/src/resolver.rs), [`engine.rs`](crates/pyward-core/src/engine.rs), [`entrypoints.rs`](crates/pyward-core/src/entrypoints.rs)):** Extracts `APIRouter(...)` / `FastAPI(...)` constructors, intra-module router aliases, and transitive `include_router(..., dependencies=...)` mount edges in Pass 1/Pass 2 (`CACHE_FORMAT_VERSION = "postcard_v2"` while preserving `SCHEMA_VERSION = 2`) so `require_contract` (`has_decorator_kwarg: ["dependencies"]`) and the `fastapi` entry-point pack inherit router-level dependencies.
+
 ## [0.3.0] - 2026-12-11
 
 ### Added
